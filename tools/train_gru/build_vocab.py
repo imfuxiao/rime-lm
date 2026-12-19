@@ -95,6 +95,24 @@ def parse_opencc_char_file(path: Path) -> Dict[int, int]:
     return mapping
 
 
+def load_opencc_s2t_phrase_keys(opencc_dir: Path | None) -> Set[str]:
+    keys: Set[str] = set()
+    if not opencc_dir or not opencc_dir.exists():
+        return keys
+    path = opencc_dir / "STPhrases.txt"
+    if not path.exists():
+        return keys
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#") or "\t" not in s:
+                continue
+            src = s.split("\t", 1)[0]
+            if 2 <= len(src) <= 4 and all(ord(c) <= 0xFFFF for c in src):
+                keys.add(src)
+    return keys
+
+
 def parse_opencc_s2t_phrases(
     path: Path,
     s2t_char_map: Dict[int, int],
@@ -164,6 +182,10 @@ def main() -> None:
                 if w and not w.startswith("#"):
                     blacklist.add(w)
 
+    dict_chars, dict_words = load_rime_whitelist(args.rime_dict_dir)
+    opencc_src_keys = load_opencc_s2t_phrase_keys(args.opencc_dir)
+    tracked_ngrams: Set[str] | None = (dict_words | opencc_src_keys) if dict_words else None
+
     char_counts: collections.Counter = collections.Counter()
     ngram_counts: collections.Counter = collections.Counter()
 
@@ -172,17 +194,29 @@ def main() -> None:
             s = line.strip()
             if not s:
                 continue
-            for ch in s:
-                if is_cjk(ch):
-                    char_counts[ch] += 1
-            n = len(s)
-            for length in (2, 3, 4):
-                for i in range(0, n - length + 1):
-                    sub = s[i : i + length]
-                    if all(is_cjk(c) for c in sub):
-                        ngram_counts[sub] += 1
-
-    dict_chars, dict_words = load_rime_whitelist(args.rime_dict_dir)
+            for seg in s.split("，"):
+                if not seg:
+                    continue
+                for ch in seg:
+                    if is_cjk(ch):
+                        char_counts[ch] += 1
+                n = len(seg)
+                if tracked_ngrams is not None:
+                    for length in (2, 3, 4):
+                        if n < length:
+                            break
+                        for i in range(0, n - length + 1):
+                            sub = seg[i : i + length]
+                            if sub in tracked_ngrams:
+                                ngram_counts[sub] += 1
+                else:
+                    for length in (2, 3, 4):
+                        if n < length:
+                            break
+                        for i in range(0, n - length + 1):
+                            sub = seg[i : i + length]
+                            if all(is_cjk(c) for c in sub):
+                                ngram_counts[sub] += 1
 
     tokens: List[str] = list(SPECIAL_TOKENS)
     token_set: Set[str] = set(tokens)

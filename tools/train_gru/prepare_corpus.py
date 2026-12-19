@@ -4,13 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import json
 import os
 import random
 import re
 from pathlib import Path
-from typing import Iterable, List, Set
+from typing import Deque, Iterable, Iterator, List, Set
 
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
@@ -54,6 +55,9 @@ def normalize_text(text: str) -> str:
     s = HTML_TAG_RE.sub(" ", s)
     s = URL_RE.sub(" ", s)
     s = EMAIL_RE.sub(" ", s)
+    # Strip lightweight Markdown formatting while preserving strict CJK-ratio filtering.
+    s = re.sub(r"(?m)^\s*#{1,6}\s+", "", s)
+    s = s.replace("**", "").replace("__", "").replace("`", "")
     s = s.replace(",", "，")
     s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", s)
     return s
@@ -100,38 +104,59 @@ def clean_sentence(raw: str) -> str:
     return cleaned
 
 
+def iter_file_lines(fp: Path) -> Iterator[str]:
+    with fp.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            if fp.suffix.lower() == ".jsonl":
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, list):
+                        for utt in obj:
+                            if isinstance(utt, str):
+                                yield utt
+                    elif isinstance(obj, dict):
+                        for k in ("text", "content", "sentence", "utterance"):
+                            if isinstance(obj.get(k), str):
+                                yield obj[k]
+                                break
+                        if isinstance(obj.get("conversation"), list):
+                            for utt in obj["conversation"]:
+                                if isinstance(utt, str):
+                                    yield utt
+                except json.JSONDecodeError:
+                    continue
+            else:
+                yield line
+
+
 def iter_raw_lines(directory: Path) -> Iterable[str]:
     if not directory or not directory.exists():
         return
-    files = sorted(p for p in directory.rglob("*") if p.is_file())
-    for fp in files:
-        if fp.suffix.lower() not in {".txt", ".jsonl", ".json", ".tsv"}:
-            continue
-        with fp.open("r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                if fp.suffix.lower() == ".jsonl":
-                    try:
-                        obj = json.loads(line)
-                        if isinstance(obj, list):
-                            for utt in obj:
-                                if isinstance(utt, str):
-                                    yield utt
-                        elif isinstance(obj, dict):
-                            for k in ("text", "content", "sentence", "utterance"):
-                                if isinstance(obj.get(k), str):
-                                    yield obj[k]
-                                    break
-                            if isinstance(obj.get("conversation"), list):
-                                for utt in obj["conversation"]:
-                                    if isinstance(utt, str):
-                                        yield utt
-                    except json.JSONDecodeError:
-                        continue
-                else:
-                    yield line
+    files = sorted(
+        p
+        for p in directory.rglob("*")
+        if p.is_file() and p.suffix.lower() in {".txt", ".jsonl", ".json", ".tsv"}
+    )
+    if not files:
+        return
+    # Round-robin across files so alphabetical order never starves sibling datasets.
+    queue: Deque[Iterator[str]] = collections.deque(iter_file_lines(fp) for fp in files)
+    try:
+        while queue:
+            it = queue.popleft()
+            try:
+                yield next(it)
+                queue.append(it)
+            except StopIteration:
+                pass
+    finally:
+        for it in queue:
+            close_fn = getattr(it, "close", None)
+            if close_fn is not None:
+                close_fn()
 
 
 def iter_rime_dict_entries(rime_dict_dir: Path | None) -> Iterable[str]:
@@ -179,7 +204,7 @@ def extract_sentences(directory: Path | None, blacklist: Set[str], max_bytes: in
             if not seg or has_pii_or_unsafe(seg, blacklist):
                 continue
             cleaned = clean_sentence(seg)
-            if cleaned:
+            if cleaned and not has_pii_or_unsafe(cleaned, blacklist):
                 out.append(cleaned)
                 acc_bytes += len(cleaned.encode("utf-8")) + 1
                 if acc_bytes >= max_bytes:

@@ -28,7 +28,7 @@ constexpr uint32_t kLmHiddenDim = 256u;
 constexpr uint32_t kLmNumLayers = 2u;
 constexpr size_t kLmAlign64 = 64u;
 constexpr float kLmUnkMaxUnigramLogp = -12.5f;
-constexpr float kLmDefaultKappaCohesion = 2.8f;
+constexpr float kLmDefaultKappaCohesion = 2.82f;
 constexpr float kLmOovTailCap = -0.6f;
 
 enum LmModelFlags : uint32_t {

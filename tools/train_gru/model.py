@@ -15,10 +15,11 @@ import torch.nn.functional as F
 def quant_per_channel_int8_ste(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """STE per-output-channel symmetric INT8 quantization returning (q_ste[R,C], scale[R])."""
     max_abs = w.detach().abs().amax(dim=-1, keepdim=True)
+    c127 = torch.full_like(max_abs, 127.0)
     scale = torch.where(
         max_abs < 1e-12,
         torch.zeros_like(max_abs),
-        torch.clamp(max_abs / 127.0, min=1e-7),
+        torch.clamp(max_abs / c127, min=1e-7),
     ).to(torch.float16).to(w.dtype)
     safe_scale = torch.where(scale > 0.0, scale, torch.ones_like(scale))
     q = torch.where(
@@ -35,8 +36,10 @@ def quant_per_token_int8_ste(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     """STE per-token dynamic symmetric INT8 quantization returning (q_ste[...,C], scale[...,1])."""
     max_abs = x.detach().abs().amax(dim=-1, keepdim=True)
     safe_max = torch.where(max_abs < 1e-12, torch.ones_like(max_abs), max_abs)
-    scale = torch.where(max_abs < 1e-12, torch.zeros_like(max_abs), max_abs / 127.0)
-    inv_scale = torch.where(max_abs < 1e-12, torch.zeros_like(max_abs), 127.0 / safe_max)
+    # Use Tensor / Tensor so PyTorch emits true IEEE-754 fdiv matching NumPy & C++ (127.0f / max_abs).
+    c127 = torch.full_like(safe_max, 127.0)
+    scale = torch.where(max_abs < 1e-12, torch.zeros_like(max_abs), max_abs / c127)
+    inv_scale = torch.where(max_abs < 1e-12, torch.zeros_like(max_abs), c127 / safe_max)
     q = torch.clamp(torch.round(x * inv_scale), -127.0, 127.0)
     scaled_x = x * inv_scale
     q_ste = scaled_x + (q - scaled_x).detach()

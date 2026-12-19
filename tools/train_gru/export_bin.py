@@ -54,11 +54,11 @@ def quantize_per_row_int8(w: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 
 def quantize_vector_int8(x: np.ndarray) -> Tuple[np.ndarray, np.float32]:
     x = np.asarray(x, dtype=np.float32)
-    max_abs = float(np.max(np.abs(x)))
-    if max_abs < 1e-12 or not np.isfinite(max_abs):
+    max_abs = np.max(np.abs(x))  # keep as np.float32 for bit-exact fdiv parity with C++ & PyTorch
+    if float(max_abs) < 1e-12 or not np.isfinite(float(max_abs)):
         return np.zeros(x.shape, dtype=np.int8), np.float32(0.0)
-    scale = np.float32(max_abs / 127.0)
-    inv_scale = np.float32(127.0 / max_abs)
+    scale = np.float32(max_abs / np.float32(127.0))
+    inv_scale = np.float32(np.float32(127.0) / max_abs)
     q = np.clip(np.rint(x * inv_scale), -127.0, 127.0).astype(np.int8)
     return q, scale
 
@@ -125,6 +125,7 @@ class LmBinSimulator:
 
         vq_bytes = align64(V * E)
         self.vocab_q = np.frombuffer(raw, dtype=np.int8, count=V * E, offset=vocab_off).reshape(V, E)
+        self.vocab_q_f32 = np.ascontiguousarray(self.vocab_q, dtype=np.float32)
         self.vocab_scale = np.frombuffer(raw, dtype=np.float16, count=V, offset=vocab_off + vq_bytes).astype(np.float32)
 
         self.layers = []
@@ -133,6 +134,7 @@ class LmBinSimulator:
             in_d = E if l == 0 else H
             out_d = 3 * H
             wih_q = np.frombuffer(raw, dtype=np.int8, count=out_d * in_d, offset=p).reshape(out_d, in_d)
+            wih_q_f32 = np.ascontiguousarray(wih_q, dtype=np.float32)
             p += align64(out_d * in_d)
             wih_s = np.frombuffer(raw, dtype=np.float16, count=out_d, offset=p).astype(np.float32)
             p += align64(out_d * 2)
@@ -140,21 +142,23 @@ class LmBinSimulator:
             p += align64(out_d * 4)
 
             whh_q = np.frombuffer(raw, dtype=np.int8, count=out_d * H, offset=p).reshape(out_d, H)
+            whh_q_f32 = np.ascontiguousarray(whh_q, dtype=np.float32)
             p += align64(out_d * H)
             whh_s = np.frombuffer(raw, dtype=np.float16, count=out_d, offset=p).astype(np.float32)
             p += align64(out_d * 2)
             bhh = np.frombuffer(raw, dtype=np.float32, count=out_d, offset=p).copy()
             p += align64(out_d * 4)
-            self.layers.append((wih_q, wih_s, bih, whh_q, whh_s, bhh))
+            self.layers.append((wih_q, wih_q_f32, wih_s, bih, whh_q, whh_q_f32, whh_s, bhh))
 
         pq_bytes = align64(E * H)
         self.proj_q = np.frombuffer(raw, dtype=np.int8, count=E * H, offset=proj_off).reshape(E, H)
+        self.proj_q_f32 = np.ascontiguousarray(self.proj_q, dtype=np.float32)
         self.proj_scale = np.frombuffer(raw, dtype=np.float16, count=E, offset=proj_off + pq_bytes).astype(np.float32)
         self.rms_w = np.frombuffer(raw, dtype=np.float32, count=E, offset=norm_off).copy()
 
     def step_token(self, token_id: int, h_fp16: np.ndarray) -> None:
         H = self.hidden_dim
-        for l, (wih_q, wih_s, bih, whh_q, whh_s, bhh) in enumerate(self.layers):
+        for l, (_wih_q, wih_q_f32, wih_s, bih, _whh_q, whh_q_f32, whh_s, bhh) in enumerate(self.layers):
             if l == 0:
                 x_q = self.vocab_q[token_id]
                 x_scale = np.float32(self.vocab_scale[token_id])
@@ -162,12 +166,14 @@ class LmBinSimulator:
                 h0_f32 = h_fp16[0].astype(np.float32)
                 x_q, x_scale = quantize_vector_int8(h0_f32)
 
-            dot_x = (wih_q.astype(np.int32) @ x_q.astype(np.int32)).astype(np.float32)
+            # For K <= 256 and int8 in [-127, 127], max |dot| = 4,129,024 < 2^24,
+            # so float32 BLAS matvec is bit-exact to int32 accumulation.
+            dot_x = wih_q_f32 @ x_q.astype(np.float32)
             gx = dot_x * (wih_s * x_scale) + bih
 
             h_prev = h_fp16[l].astype(np.float32)
             h_q, h_scale = quantize_vector_int8(h_prev)
-            dot_h = (whh_q.astype(np.int32) @ h_q.astype(np.int32)).astype(np.float32)
+            dot_h = whh_q_f32 @ h_q.astype(np.float32)
             gh = dot_h * (whh_s * h_scale) + bhh
 
             r = sigmoid_f32(gx[:H] + gh[:H])
@@ -176,22 +182,25 @@ class LmBinSimulator:
             h_new = ((np.float32(1.0) - z) * n + z * h_prev).astype(np.float32)
             h_fp16[l] = h_new.astype(np.float16)
 
-    def logits_from_h(self, h_top_fp16: np.ndarray) -> np.ndarray:
+    def logits_from_h(self, h_top_fp16: np.ndarray, return_u_q: bool = False):
         h1_f32 = h_top_fp16.astype(np.float32)
         h1_q, h1_scale = quantize_vector_int8(h1_f32)
-        dot_p = (self.proj_q.astype(np.int32) @ h1_q.astype(np.int32)).astype(np.float32)
+        dot_p = self.proj_q_f32 @ h1_q.astype(np.float32)
         proj = dot_p * (self.proj_scale * h1_scale)
         inv_rms = np.float32(1.0 / np.sqrt(float(np.mean(proj * proj)) + 1e-5))
         u = proj * inv_rms * self.rms_w
         u_q, u_scale = quantize_vector_int8(u)
-        dot_v = (self.vocab_q.astype(np.int32) @ u_q.astype(np.int32)).astype(np.float32)
-        return dot_v * (self.vocab_scale * u_scale) + self.vocab_bias
+        dot_v = self.vocab_q_f32 @ u_q.astype(np.float32)
+        logits = dot_v * (self.vocab_scale * u_scale) + self.vocab_bias
+        if return_u_q:
+            return logits, u_q, u_scale
+        return logits
 
-    def forward_token_ids(self, token_ids: List[int]) -> np.ndarray:
+    def forward_token_ids(self, token_ids: List[int], return_u_q: bool = False):
         h_fp16 = np.zeros((self.num_layers, self.hidden_dim), dtype=np.float16)
         for tid in token_ids:
             self.step_token(tid, h_fp16)
-        return self.logits_from_h(h_fp16[-1])
+        return self.logits_from_h(h_fp16[-1], return_u_q=return_u_q)
 
 
 def pack_lm_bin(
@@ -368,7 +377,13 @@ def verify_and_export_vectors(
         for ctx in test_contexts:
             toks = fmm_segment(ctx, sim.trie) if ctx else []
             tids = [sim.bos_id] + [int(sim.trie[t]) for t in toks]
-            sim_logits = sim.forward_token_ids(tids)
+            sim_logits, u_q, u_scale = sim.forward_token_ids(tids, return_u_q=True)
+
+            # Machine-verify exact 0-bit parity between float32 BLAS dot and int32 dot.
+            int32_dot = (sim.vocab_q.astype(np.int32) @ u_q.astype(np.int32)).astype(np.float32)
+            f32_dot = sim.vocab_q_f32 @ u_q.astype(np.float32)
+            int_blas_diff = float(np.max(np.abs(int32_dot - f32_dot)))
+            assert int_blas_diff == 0.0, f"int32 vs f32 BLAS dot mismatch: {int_blas_diff}"
 
             inp = torch.tensor([tids], dtype=torch.long)
             pt_logits = model(inp, qat=True)[0, -1].numpy().astype(np.float32)

@@ -7,7 +7,7 @@ import argparse
 import json
 import random
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import marisa_trie
 import numpy as np
@@ -49,7 +49,7 @@ class TokenShardDataset(Dataset):
         shard_dir: Path,
         split: str,
         vocab_meta: dict,
-        max_seq_len: int = 128,
+        max_seq_len: int = 64,
         word_dropout: float = 0.12,
         prefix_trunc: float = 0.20,
         augment: bool = True,
@@ -81,6 +81,8 @@ class TokenShardDataset(Dataset):
         return self.num_sents
 
     def __getitem__(self, idx: int) -> Tuple[List[int], List[int]]:
+        if idx < 0:
+            return [], []
         start = int(self.offsets[idx])
         end = int(self.offsets[idx + 1])
         raw = self.tokens[start:end].tolist()
@@ -106,15 +108,20 @@ class TokenShardDataset(Dataset):
         return full[:-1], full[1:]
 
 
-def make_collate_fn(pad_id: int):
+def make_collate_fn(pad_id: int, b_to_t: Optional[Dict[int, int]] = None):
     def collate(batch: List[Tuple[List[int], List[int]]]) -> Tuple[torch.Tensor, torch.Tensor]:
-        max_len = max(len(x) for x, _ in batch)
-        x_tensor = torch.full((len(batch), max_len), pad_id, dtype=torch.long)
-        y_tensor = torch.full((len(batch), max_len), pad_id, dtype=torch.long)
+        if b_to_t is not None and len(batch) in b_to_t:
+            target_t = int(b_to_t[len(batch)])
+        else:
+            target_t = max(1, max((len(x) for x, _ in batch), default=1))
+        x_tensor = torch.full((len(batch), target_t), pad_id, dtype=torch.long)
+        y_tensor = torch.full((len(batch), target_t), pad_id, dtype=torch.long)
         for i, (xs, ys) in enumerate(batch):
-            L = len(xs)
-            x_tensor[i, :L] = torch.tensor(xs, dtype=torch.long)
-            y_tensor[i, :L] = torch.tensor(ys, dtype=torch.long)
+            if not xs:
+                continue
+            L = min(len(xs), target_t)
+            x_tensor[i, :L] = torch.tensor(xs[:L], dtype=torch.long)
+            y_tensor[i, :L] = torch.tensor(ys[:L], dtype=torch.long)
         return x_tensor, y_tensor
 
     return collate
