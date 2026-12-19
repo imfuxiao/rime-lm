@@ -1,0 +1,9 @@
+.DS_Store
+build/
+.venv/
+__pycache__/
+*.pyc
+tools/train_gru/work/
+tools/train_gru/data/
+*.pt
+*.npz

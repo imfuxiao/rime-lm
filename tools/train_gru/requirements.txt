@@ -1,0 +1,4 @@
+torch>=2.2.0
+marisa-trie>=1.1.0
+numpy>=1.26.0
+pyyaml>=6.0
