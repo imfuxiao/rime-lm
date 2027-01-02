@@ -44,9 +44,9 @@ typedef struct rime_lm_runtime_options_t {
       user_weight; /* offset 12..16: < 0.0f => 1.5f; 0.0f disables user boost */
   float dict_prefix_weight; /* offset 16..20: < 0.0f => 0.8f; 0.0f disables dict
                                recall */
-  float grammar_scale;      /* offset 20..24: < 0.0f => 1.0f; 0.0f falls back to
+  float grammar_scale;      /* offset 20..24: < 0.0f => 1.5f; 0.0f falls back to
                                kPenalty */
-  float rerank_scale;    /* offset 24..28: < 0.0f => 1.0f; 0.0f disables rerank
+  float rerank_scale;    /* offset 24..28: < 0.0f => 1.5f; 0.0f disables rerank
                             delta */
   uint32_t reserved_pad; /* offset 28..32: explicit 8-byte alignment padding */
   const char*
@@ -84,8 +84,29 @@ typedef struct rime_lm_predict_candidate_t {
   uint8_t reserved[2]; /* offset 70..72 */
 } RimeLmPredictCandidate;
 
+typedef struct rime_lm_runtime_stats_t {
+  int data_size; /* offset 0..4: RIME_STRUCT_INIT(RimeLmRuntimeStats, stats) */
+  uint32_t reserved_pad;            /* offset 4..8: explicit 8-byte alignment */
+  uint64_t grammar_turns;           /* offset 8..16: primary grammar turns */
+  uint64_t budget_overrun_turns;    /* offset 16..24: primary turns hitting soft time budget */
+  uint64_t secondary_overrun_turns; /* offset 24..32: secondary passes hitting soft time budget */
+  uint64_t arena_bytes;             /* offset 32..40: currently mapped LmArena bytes (0 after trim) */
+} RimeLmRuntimeStats;
+
+static inline void rime_lm_init_runtime_stats(RimeLmRuntimeStats* stats) {
+  if (!stats)
+    return;
+  RIME_STRUCT_INIT(RimeLmRuntimeStats, *stats);
+  stats->reserved_pad = 0;
+  stats->grammar_turns = 0;
+  stats->budget_overrun_turns = 0;
+  stats->secondary_overrun_turns = 0;
+  stats->arena_bytes = 0;
+}
+
 RIME_DLL bool rime_lm_configure(const RimeLmRuntimeOptions* options);
 RIME_DLL bool rime_lm_is_enabled(void);
+RIME_DLL bool rime_lm_prewarm(void);
 RIME_DLL void rime_lm_trim_memory(void);
 
 RIME_DLL size_t
@@ -99,6 +120,12 @@ RIME_DLL bool rime_lm_learn_predicted_word(RimeSessionId session_id,
                                            const char* committed_utf8,
                                            bool selected_from_prediction);
 
+/* Record a bypass association commit into the session's in-memory
+ * commit_history without writing to user_lm.bin (used when auto_learn is off).
+ */
+RIME_DLL bool rime_lm_record_bypass_commit(RimeSessionId session_id,
+                                           const char* committed_utf8);
+
 RIME_DLL bool rime_lm_adjust_predicted_word(RimeSessionId session_id,
                                             const char* context_utf8,
                                             const char* candidate_utf8,
@@ -107,6 +134,8 @@ RIME_DLL bool rime_lm_adjust_predicted_word(RimeSessionId session_id,
 RIME_DLL void rime_lm_flush_user_db(void);
 RIME_DLL bool rime_lm_export_user_tsv(const char* tsv_path);
 RIME_DLL bool rime_lm_import_user_tsv(const char* tsv_path);
+RIME_DLL bool rime_lm_get_runtime_stats(RimeLmRuntimeStats* out_stats);
+RIME_DLL void rime_lm_reset_runtime_stats(void);
 
 typedef struct rime_lm_api_t {
   int data_size;
@@ -128,6 +157,11 @@ typedef struct rime_lm_api_t {
   void (*flush_prediction_user_db)(void);
   bool (*export_prediction_user_tsv)(const char* tsv_path);
   bool (*import_prediction_user_tsv)(const char* tsv_path);
+  bool (*record_bypass_commit)(RimeSessionId session_id,
+                               const char* committed_utf8);
+  bool (*get_runtime_stats)(RimeLmRuntimeStats* out_stats);
+  void (*reset_runtime_stats)(void);
+  bool (*prewarm_lm)(void);
 } RimeLmApi;
 
 #ifdef __cplusplus
@@ -139,6 +173,7 @@ using LmPredictAction = RimeLmPredictAction;
 using LmPredictSource = RimeLmPredictSource;
 using LmRuntimeOptionsC = RimeLmRuntimeOptions;
 using LmPredictCandidateC = RimeLmPredictCandidate;
+using LmRuntimeStatsC = RimeLmRuntimeStats;
 
 constexpr LmPredictAction kLmActionBoost = kRimeLmActionBoost;
 constexpr LmPredictAction kLmActionDemote = kRimeLmActionDemote;
@@ -160,6 +195,9 @@ inline bool configure_lm(const LmRuntimeOptionsC* options) {
 inline bool is_lm_enabled() {
   return rime_lm_is_enabled();
 }
+inline bool prewarm_lm() {
+  return rime_lm_prewarm();
+}
 inline void trim_lm_memory() {
   rime_lm_trim_memory();
 }
@@ -177,6 +215,10 @@ inline bool learn_predicted_word(RimeSessionId session_id,
   return rime_lm_learn_predicted_word(session_id, context_utf8, committed_utf8,
                                       selected_from_prediction);
 }
+inline bool record_bypass_commit(RimeSessionId session_id,
+                                 const char* committed_utf8) {
+  return rime_lm_record_bypass_commit(session_id, committed_utf8);
+}
 inline bool adjust_predicted_word(RimeSessionId session_id,
                                   const char* context_utf8,
                                   const char* candidate_utf8,
@@ -192,6 +234,15 @@ inline bool export_prediction_user_tsv(const char* tsv_path) {
 }
 inline bool import_prediction_user_tsv(const char* tsv_path) {
   return rime_lm_import_user_tsv(tsv_path);
+}
+inline void init_lm_runtime_stats(LmRuntimeStatsC* stats) {
+  rime_lm_init_runtime_stats(stats);
+}
+inline bool get_lm_runtime_stats(LmRuntimeStatsC* out_stats) {
+  return rime_lm_get_runtime_stats(out_stats);
+}
+inline void reset_lm_runtime_stats() {
+  rime_lm_reset_runtime_stats();
 }
 
 } /* namespace hamster */

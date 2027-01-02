@@ -32,7 +32,10 @@ int main() {
   const auto* lm_api = reinterpret_cast<const RimeLmApi*>(lm_mod->get_api());
   if (!lm_api || !RIME_API_AVAILABLE(lm_api, configure_lm) ||
       !RIME_API_AVAILABLE(lm_api, predict_next_words) ||
-      !RIME_API_AVAILABLE(lm_api, trim_lm_memory)) {
+      !RIME_API_AVAILABLE(lm_api, trim_lm_memory) ||
+      !RIME_API_AVAILABLE(lm_api, get_runtime_stats) ||
+      !RIME_API_AVAILABLE(lm_api, reset_runtime_stats) ||
+      !RIME_API_AVAILABLE(lm_api, prewarm_lm)) {
     std::cerr << "RimeLmApi incomplete\n";
     return 1;
   }
@@ -67,6 +70,12 @@ int main() {
   RimeLmPredictCandidate cands[4]{};
   size_t n = lm_api->predict_next_words(0, "今天", cands, 4);
   ok &= (n >= 1 && std::string(cands[0].text) == "天气");
+
+  lm_api->reset_runtime_stats();
+  RimeLmRuntimeStats stats{};
+  rime_lm_init_runtime_stats(&stats);
+  ok &= lm_api->get_runtime_stats(&stats);
+  ok &= (stats.grammar_turns == 0 && stats.budget_overrun_turns == 0);
 
   lm_api->flush_prediction_user_db();
   lm_api->trim_lm_memory();

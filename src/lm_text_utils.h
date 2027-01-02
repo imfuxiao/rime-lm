@@ -156,6 +156,14 @@ inline std::string SliceUtf8ByCodepoints(std::string_view s,
 }
 
 inline bool HasCjkCharacter(std::string_view s) {
+  if (s.size() >= 3u) {
+    const uint8_t b0 = static_cast<uint8_t>(s[0]);
+    if (b0 >= 0xE5u && b0 <= 0xE9u &&
+        (static_cast<uint8_t>(s[1]) & 0xC0u) == 0x80u &&
+        (static_cast<uint8_t>(s[2]) & 0xC0u) == 0x80u) {
+      return true;
+    }
+  }
   size_t pos = 0;
   uint32_t cp = 0;
   while (DecodeNextUtf8(s, &pos, &cp)) {

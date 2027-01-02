@@ -2,15 +2,15 @@
 
 #include "commit_observer.h"
 
-#include <string>
-#include <string_view>
-#include <vector>
 #include <rime/candidate.h>
 #include <rime/commit_history.h>
 #include <rime/composition.h>
 #include <rime/gear/translator_commons.h>
 #include <rime/schema.h>
 #include <rime/service.h>
+#include <string>
+#include <string_view>
+#include <vector>
 #include "lm_config.h"
 #include "lm_format.h"
 #include "lm_text_utils.h"
@@ -18,14 +18,25 @@
 
 namespace rime::lm {
 
+bool IsSkippableLmSegment(const rime::Segment& seg) {
+  if (seg.HasTag("reverse_lookup") || seg.HasTag("punct") ||
+      seg.HasTag("raw") || seg.HasTag("thru")) {
+    return true;
+  }
+  constexpr std::string_view kReverseSuffix = "_reverse";
+  for (const auto& tag : seg.tags) {
+    if (tag.size() >= kReverseSuffix.size() &&
+        tag.compare(tag.size() - kReverseSuffix.size(), kReverseSuffix.size(),
+                    kReverseSuffix) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 namespace {
 
 constexpr size_t kMaxCommitLearnChars = 32u;
-
-bool ShouldSkipSegment(const rime::Segment& seg) {
-  return seg.HasTag("reverse_lookup") || seg.HasTag("punct") ||
-         seg.HasTag("raw") || seg.HasTag("thru");
-}
 
 bool ContainsSentenceBoundary(std::string_view s) {
   size_t pos = 0;
@@ -56,7 +67,8 @@ void HandleCommitEvent(rime::Context* ctx, rime::Schema* schema) {
 
   const EffectiveLmConfig cfg =
       LmConfigManager::instance().Resolve(schema ? schema->config() : nullptr);
-  if (!cfg.enabled || !cfg.enable_predict || !cfg.auto_learn_commits) {
+  if (!cfg.enabled || !cfg.auto_learn_commits ||
+      !(cfg.enable_predict || cfg.enable_grammar || cfg.enable_reranker)) {
     return;
   }
 
@@ -67,7 +79,7 @@ void HandleCommitEvent(rime::Context* ctx, rime::Schema* schema) {
   // Reject overly long commits/pastes upfront before learning any clause.
   size_t total_chars = 0;
   for (const rime::Segment& seg : comp) {
-    if (ShouldSkipSegment(seg))
+    if (IsSkippableLmSegment(seg))
       continue;
     auto cand = seg.GetSelectedCandidate();
     if (!cand)
@@ -88,7 +100,8 @@ void HandleCommitEvent(rime::Context* ctx, rime::Schema* schema) {
   // this commit!
   std::string clause_ctx = ctx->commit_history().empty()
                                ? std::string()
-                               : ctx->commit_history().latest_text();
+                               : PredictionService::BuildCommitHistoryTail(
+                                     ctx->commit_history(), 32u);
 
   std::vector<std::string> words;
   std::string full_surface;
@@ -108,7 +121,7 @@ void HandleCommitEvent(rime::Context* ctx, rime::Schema* schema) {
         (cand && ContainsSentenceBoundary(cand->text())) ||
         ContainsSentenceBoundary(raw_slice);
 
-    if (ShouldSkipSegment(seg)) {
+    if (IsSkippableLmSegment(seg)) {
       if (has_boundary) {
         flush_clause();
         clause_ctx.clear();
@@ -201,10 +214,126 @@ CommitObserverRegistry& CommitObserverRegistry::instance() {
 void CommitObserverRegistry::CleanupDisconnectedLocked() {
   for (auto it = connections_.begin(); it != connections_.end();) {
     if (!it->second.connected()) {
+      PredictionService::instance().ForgetContextExternalPrefix(it->first);
       it = connections_.erase(it);
     } else {
       ++it;
     }
+  }
+  for (auto it = compose_connections_.begin();
+       it != compose_connections_.end();) {
+    if (!it->second.connected()) {
+      PredictionService::instance().ForgetContextExternalPrefix(it->first);
+      it = compose_connections_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = select_connections_.begin();
+       it != select_connections_.end();) {
+    if (!it->second.connected()) {
+      PredictionService::instance().ForgetContextExternalPrefix(it->first);
+      it = select_connections_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+namespace {
+
+size_t EffectiveClosedSegmentEnd(const rime::Segment& seg) {
+  if (seg.status >= rime::Segment::kSelected) {
+    if (auto sel = seg.GetSelectedCandidate()) {
+      if (sel->end() < seg.end) {
+        return sel->end();
+      }
+    }
+  }
+  return seg.end;
+}
+
+void PrepareThreadComposeContext(rime::Context* c) {
+  if (!c || c->get_option("ascii_mode") || c->input().empty()) {
+    PredictionService::ClearThreadComposePrefix();
+    PredictionService::ClearThreadComposeStart();
+    return;
+  }
+  PredictionService::MarkThreadComposeStart();
+  std::string prefix;
+  // Include commit_history ONLY when it explicitly ends with Chinese comma '，'
+  // (active intra-sentence clause continuation), preventing stale
+  // cross-sentence / cross-app commit_history pollution.
+  if (!c->commit_history().empty()) {
+    const std::string tail =
+        PredictionService::BuildCommitHistoryTail(c->commit_history(), 32u);
+    if (tail.size() >= 3u &&
+        tail.compare(tail.size() - 3u, 3u, "\xEF\xBC\x8C") == 0) {
+      prefix = tail;
+    }
+  }
+  // Always include already-selected/confirmed segments in the active
+  // composition before the caret (accounting for partial selections where
+  // Segment::Close() has not shrunk seg.end to sel->end() yet).
+  const size_t caret = c->caret_pos();
+  for (const rime::Segment& seg : c->composition()) {
+    if (seg.status >= rime::Segment::kSelected &&
+        EffectiveClosedSegmentEnd(seg) <= caret) {
+      if (auto sel = seg.GetSelectedCandidate()) {
+        prefix += sel->text();
+      }
+    } else {
+      break;
+    }
+  }
+  if (prefix.empty()) {
+    PredictionService::ClearThreadComposePrefix();
+  } else {
+    PredictionService::SetThreadComposePrefix(CleanContextTail(prefix, 32u));
+  }
+}
+
+}  // namespace
+
+void CommitObserverRegistry::EnsureComposeContextHookForEngine(
+    rime::Engine* engine) {
+  if (!engine || !engine->context())
+    return;
+  rime::Context* ctx = engine->context();
+  std::lock_guard<std::mutex> lock(mutex_);
+  CleanupDisconnectedLocked();
+  auto it = compose_connections_.find(ctx);
+  if (it == compose_connections_.end() || !it->second.connected()) {
+    // Connect at_front so this runs synchronously on the compose thread right
+    // before ConcreteEngine::OnContextUpdate -> Compose(ctx).
+    compose_connections_[ctx] = ctx->update_notifier().connect(
+        &PrepareThreadComposeContext, boost::signals2::at_front);
+  }
+  auto sit = select_connections_.find(ctx);
+  if (sit == select_connections_.end() || !sit->second.connected()) {
+    // ConcreteEngine::OnSelect runs seg.Close() (shrinking seg.end to
+    // cand->end() on partial selection) and then calls Compose(ctx) directly
+    // without firing update_notifier whenever closed_end < input.length() and
+    // closed_end < caret_pos(). Since at_front runs before seg.Close(), check
+    // EffectiveClosedSegmentEnd(back()) so partial selections are captured.
+    select_connections_[ctx] = ctx->select_notifier().connect(
+        [](rime::Context* c) {
+          if (!c || c->composition().empty()) {
+            PredictionService::ClearThreadComposePrefix();
+            PredictionService::ClearThreadComposeStart();
+            return;
+          }
+          const size_t closed_end =
+              EffectiveClosedSegmentEnd(c->composition().back());
+          if (closed_end >= c->input().length() ||
+              closed_end >= c->caret_pos()) {
+            PredictionService::ClearThreadComposePrefix();
+            PredictionService::ClearThreadComposeStart();
+            return;
+          }
+          PrepareThreadComposeContext(c);
+        },
+        boost::signals2::at_front);
   }
 }
 
@@ -248,9 +377,22 @@ void CommitObserverRegistry::EnsureAttachedForSession(
 void CommitObserverRegistry::DetachAll() {
   std::lock_guard<std::mutex> lock(mutex_);
   for (auto& kv : connections_) {
+    PredictionService::instance().ForgetContextExternalPrefix(kv.first);
     kv.second.disconnect();
   }
   connections_.clear();
+  for (auto& kv : compose_connections_) {
+    PredictionService::instance().ForgetContextExternalPrefix(kv.first);
+    kv.second.disconnect();
+  }
+  compose_connections_.clear();
+  for (auto& kv : select_connections_) {
+    PredictionService::instance().ForgetContextExternalPrefix(kv.first);
+    kv.second.disconnect();
+  }
+  select_connections_.clear();
+  PredictionService::ClearThreadComposePrefix();
+  PredictionService::ClearThreadComposeStart();
 }
 
 LmLearnerProcessor::LmLearnerProcessor(const rime::Ticket& ticket)
@@ -260,8 +402,15 @@ LmLearnerProcessor::LmLearnerProcessor(const rime::Ticket& ticket)
   rime::Config* cfg_ptr =
       engine_->schema() ? engine_->schema()->config() : nullptr;
   const EffectiveLmConfig cfg = LmConfigManager::instance().Resolve(cfg_ptr);
-  if (cfg.enabled && cfg.enable_predict && cfg.auto_learn_commits) {
-    CommitObserverRegistry::instance().EnsureAttachedForEngine(engine_);
+  if (cfg.enabled) {
+    if (cfg.auto_learn_commits &&
+        (cfg.enable_predict || cfg.enable_grammar || cfg.enable_reranker)) {
+      CommitObserverRegistry::instance().EnsureAttachedForEngine(engine_);
+    }
+    if (cfg.enable_grammar) {
+      CommitObserverRegistry::instance().EnsureComposeContextHookForEngine(
+          engine_);
+    }
   }
 }
 

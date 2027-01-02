@@ -3,17 +3,17 @@
 #ifndef RIME_LM_DICT_PREFIX_RECALL_H_
 #define RIME_LM_DICT_PREFIX_RECALL_H_
 
+#include <marisa.h>
+#include <rime/common.h>
+#include <rime/config.h>
+#include <rime/dict/table.h>
+#include <rime/schema.h>
+#include <rime_api.h>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
-#include <marisa.h>
-#include <rime_api.h>
-#include <rime/common.h>
-#include <rime/config.h>
-#include <rime/dict/table.h>
-#include <rime/schema.h>
 #include "lm_config.h"
 
 namespace rime::lm {
@@ -45,15 +45,27 @@ class RIME_DLL DictPrefixRecall {
                                rime::Config* config,
                                const EffectiveLmConfig& cfg);
 
+  // Count untoned syllable differences between two Rime Code vectors ignoring
+  // tone marks/digits and auxiliary-code suffixes (e.g. "zhèng" == "zhěng" ->
+  // 0, while "mèng...mèng" vs "néng...néng" -> 2).
+  size_t CountUntonedSyllableDiffs(rime::Schema* schema,
+                                   const EffectiveLmConfig& cfg,
+                                   const rime::Code& a,
+                                   const rime::Code& b);
+
   static bool ProbeTableWeighted(const rime::Table* table);
 
-  void TrimMemory();
-
- private:
   static bool ResolveDictionaryTarget(rime::Config* config,
                                       const EffectiveLmConfig& cfg,
                                       std::string* out_ns,
                                       std::string* out_dict_name);
+
+  void TrimMemory();
+
+ private:
+  bool AcquireTable(rime::Schema* schema,
+                    const EffectiveLmConfig& cfg,
+                    rime::an<rime::Table>* out_table);
 
   bool AcquireMappedTable(rime::Schema* schema,
                           const EffectiveLmConfig& cfg,

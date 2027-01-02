@@ -7,7 +7,8 @@ set(lm_sources
   src/lm_config.cc
   src/user_ngram_store.cc
   src/dict_prefix_recall.cc
-  src/gru_model.cc
+  src/lm3_model.cc
+  src/neural_lattice_decoder.cc
   src/prediction_service.cc
   src/commit_observer.cc
   src/neural_grammar.cc
@@ -18,6 +19,11 @@ set(lm_sources
 add_library(rime-lm-objs OBJECT ${lm_sources} src/lm_module.cc)
 target_compile_features(rime-lm-objs PRIVATE cxx_std_17)
 target_include_directories(rime-lm-objs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(BUILD_MERGED_PLUGINS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../octagram/src/octagram.h")
+  message(STATUS "rime-lm: detected sibling octagram plugin; enabling dynamic complementary HybridGrammar proxy")
+  target_compile_definitions(rime-lm-objs PRIVATE RIME_LM_HAS_OCTAGRAM=1)
+  target_include_directories(rime-lm-objs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../octagram/src)
+endif()
 if(NOT WIN32)
   target_compile_options(rime-lm-objs PRIVATE
     -Wall

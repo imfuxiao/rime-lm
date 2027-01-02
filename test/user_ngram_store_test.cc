@@ -365,19 +365,23 @@ TEST_F(UserNgramStoreTest,
   ASSERT_TRUE(store.ApplyAction("北", "乙词", kRimeLmActionBlock));
   ASSERT_TRUE(store.ApplyAction("北", "丙词", kRimeLmActionBlock));
 
-  // Pinning a 4th item evicts the oldest protected entry ("甲词", Blocked).
-  // "甲词" MUST be removed/compacted out — NEVER resurrected as unblocked!
+  // Pinning a 4th item ("丁词") must keep "丁词" pinned AND keep all 3 blocked
+  // tombstones ("甲词", "乙词", "丙词") blocked — NEVER resurrecting "甲词" as
+  // an unblocked candidate or losing its -10.0f block penalty!
   ASSERT_TRUE(store.ApplyAction("北", "丁词", kRimeLmActionPin));
 
   auto res = store.LookupBackoff("北");
   bool saw_ding_pinned = false;
   for (const auto& c : res.candidates) {
-    EXPECT_NE(c.text, "甲词")
-        << "Evicted blocked tombstone resurrected as candidate!";
+    if (c.text == "甲词") {
+      EXPECT_TRUE(c.is_blocked)
+          << "Blocked tombstone resurrected as unblocked candidate!";
+    }
     if (c.text == "丁词")
       saw_ding_pinned = c.is_pinned;
   }
   EXPECT_TRUE(saw_ding_pinned);
+  EXPECT_FLOAT_EQ(store.ComputeUserBigramGain("北", "甲词"), -10.0f);
 }
 
 TEST_F(UserNgramStoreTest,
@@ -444,6 +448,88 @@ TEST_F(UserNgramStoreTest, ImportTsvPreDecaysStaleAgeAndRejectsNonCjkRows) {
       static_cast<float>(std::log1p(expected_dee) + 0.35 * std::log1p(5.0));
   EXPECT_NEAR(res.candidates[0].habit_score, expected_habit, 1e-3f);
 }
+
+#if !defined(_WIN32)
+TEST_F(UserNgramStoreTest, OpenReopensWhenUnderlyingFileUnlinkedAndReplaced) {
+  UserNgramStore store;
+  ASSERT_TRUE(store.Open(db_path_));
+  ASSERT_TRUE(store.LearnTransition("北京", "故宫", false));
+  ASSERT_EQ(store.LookupBackoff("北京").candidates.size(), 1u);
+
+  // Simulate another process (e.g. main app clearing user LM data) unlinking
+  // user_lm.bin while this process keeps the old mmap open.
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::remove(db_path_, ec));
+  ASSERT_FALSE(ec);
+
+  // Calling Open(same path) must detect the missing/changed inode, close the
+  // stale mapping, and cleanly initialize a fresh empty DB on disk.
+  ASSERT_TRUE(store.Open(db_path_));
+  EXPECT_TRUE(store.LookupBackoff("北京").candidates.empty());
+  EXPECT_EQ(store.global_tick(), 1u);
+
+  // New writes land in the freshly created on-disk file, visible to another
+  // reader process.
+  ASSERT_TRUE(store.LearnTransition("上海", "外滩", false));
+  UserNgramStore reader;
+  ASSERT_TRUE(reader.Open(db_path_));
+  auto res = reader.LookupBackoff("上海");
+  ASSERT_EQ(res.candidates.size(), 1u);
+  EXPECT_EQ(res.candidates[0].text, "外滩");
+}
+
+TEST_F(UserNgramStoreTest,
+       SelfAliasedOpenCrossProcessGlobalBlockAndNeverResurrectBlockedWord) {
+  // 1. Self-aliased Open(store.db_path()) after external unlink/replace (#5).
+  UserNgramStore store_a;
+  ASSERT_TRUE(store_a.Open(db_path_));
+  ASSERT_TRUE(store_a.LearnTransition("北京", "故宫", false));
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::remove(db_path_, ec));
+  // Passing store_a.db_path() (reference to internal member cleared in Close())
+  // MUST still succeed and reopen cleanly.
+  ASSERT_TRUE(store_a.Open(store_a.db_path()));
+  EXPECT_FALSE(store_a.db_path().empty());
+
+  // 2. Real-time cross-process global block via MAP_SHARED header bloom (#11).
+  UserNgramStore store_kb;
+  ASSERT_TRUE(store_kb.Open(db_path_));
+  EXPECT_FALSE(store_kb.IsGloballyBlocked("敏感词"));
+
+  // Main app blocks "敏感词" while keyboard extension already has user_lm.bin
+  // mapped (same inode, zero reopen!).
+  ASSERT_TRUE(store_a.ApplyAction("", "敏感词", kRimeLmActionBlockGlobal));
+  EXPECT_TRUE(store_kb.IsGloballyBlocked("敏感词"));
+  EXPECT_FLOAT_EQ(store_kb.ComputeUserBigramGain("任意", "敏感词"), -10.0f);
+
+  // Main app resets global block -> keyboard sees removal immediately too.
+  ASSERT_TRUE(store_a.ApplyAction("", "敏感词", kRimeLmActionReset));
+  EXPECT_FALSE(store_kb.IsGloballyBlocked("敏感词"));
+
+  // 3. Blocking 3+ words then pinning/blocking a 4th MUST NEVER resurrect any
+  //    blocked word (#6).
+  ASSERT_TRUE(store_a.ApplyAction("今天", "加班", kRimeLmActionBlock));
+  ASSERT_TRUE(store_a.ApplyAction("今天", "开会", kRimeLmActionBlock));
+  ASSERT_TRUE(store_a.ApplyAction("今天", "出差", kRimeLmActionBlock));
+  // Pinning a 4th word must NOT delete any of the 3 blocked tombstones!
+  ASSERT_TRUE(store_a.ApplyAction("今天", "放假", kRimeLmActionPin));
+  EXPECT_FLOAT_EQ(store_a.ComputeUserBigramGain("今天", "加班"), -10.0f);
+  EXPECT_FLOAT_EQ(store_a.ComputeUserBigramGain("今天", "开会"), -10.0f);
+  EXPECT_FLOAT_EQ(store_a.ComputeUserBigramGain("今天", "出差"), -10.0f);
+
+  // Blocking a 4th word in the same 5-target slot keeps all 4 blocked, AND
+  // pinning a 5th word + passively learning a 6th word MUST STILL leave >= 1
+  // unprotected learning slot so none of the 4 blocked tombstones is overwritten!
+  ASSERT_TRUE(store_a.ApplyAction("今天", "熬夜", kRimeLmActionBlock));
+  ASSERT_TRUE(store_a.ApplyAction("今天", "旅游", kRimeLmActionPin));
+  ASSERT_TRUE(store_a.LearnTransition("今天", "散步", false));
+  EXPECT_FLOAT_EQ(store_a.ComputeUserBigramGain("今天", "加班"), -10.0f);
+  EXPECT_FLOAT_EQ(store_a.ComputeUserBigramGain("今天", "开会"), -10.0f);
+  EXPECT_FLOAT_EQ(store_a.ComputeUserBigramGain("今天", "出差"), -10.0f);
+  EXPECT_FLOAT_EQ(store_a.ComputeUserBigramGain("今天", "熬夜"), -10.0f);
+  EXPECT_GT(store_a.ComputeUserBigramGain("今天", "散步"), 0.0f);
+}
+#endif
 
 }  // namespace
 }  // namespace rime::lm

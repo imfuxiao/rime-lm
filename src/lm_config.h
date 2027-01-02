@@ -3,6 +3,7 @@
 #ifndef RIME_LM_CONFIG_H_
 #define RIME_LM_CONFIG_H_
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -31,8 +32,8 @@ struct EffectiveLmConfig {
   uint8_t rerank_top_k = 6;
   float user_weight = 1.5f;
   float dict_prefix_weight = 0.8f;
-  float grammar_scale = 1.0f;
-  float rerank_scale = 1.0f;
+  float grammar_scale = 1.5f;
+  float rerank_scale = 1.5f;
 
   DictWeightedMode dict_weighted = DictWeightedMode::kAuto;
   std::string dictionary_override;
@@ -67,10 +68,17 @@ class RIME_DLL LmConfigManager {
 
   bool ConfigureFromHost(const RimeLmRuntimeOptions* options);
   bool IsGloballyEnabled() const;
+  PartialYamlLmConfig ExtractSchemaYaml(rime::Config* schema_config) const;
+  EffectiveLmConfig ResolveWithCachedYaml(
+      const PartialYamlLmConfig& schema_yaml,
+      bool has_schema_yaml) const;
   EffectiveLmConfig Resolve(rime::Config* schema_config) const;
 
   void ResetForTesting();
   void InvalidateYamlCacheForTesting();
+  uint64_t reset_epoch() const {
+    return reset_epoch_.load(std::memory_order_acquire);
+  }
 
   static rime::path ResolveModelPath(const std::string& spec);
   static rime::path ResolveUserDbPath(const std::string& spec);
@@ -105,6 +113,8 @@ class RIME_DLL LmConfigManager {
   };
 
   mutable std::mutex mutex_;
+  std::atomic<int8_t> fast_host_enabled_{-1};
+  std::atomic<uint64_t> reset_epoch_{1};
   HostOverride host_;
   mutable FallbackYamlCache yaml_cache_;
 };

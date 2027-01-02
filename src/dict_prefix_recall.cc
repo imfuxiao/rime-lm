@@ -2,14 +2,14 @@
 
 #include "dict_prefix_recall.h"
 
-#include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <filesystem>
 #include <rime/dict/dictionary.h>
 #include <rime/resource.h>
 #include <rime/service.h>
 #include <rime/ticket.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
 #include "lm_format.h"
 #include "lm_text_utils.h"
 
@@ -61,12 +61,21 @@ bool DictPrefixRecall::ResolveDictionaryTarget(rime::Config* config,
       }
     }
   }
+  // Fallback for Lua-wrapped primary script translators (e.g. moran's
+  // `lua_translator@*moran_express_translator` which instantiates
+  // `script_translator@smart` dynamically without listing it directly under
+  // `engine/translators`).
+  if (config->GetString("smart/dictionary", &dict_name) && !dict_name.empty()) {
+    *out_ns = "smart";
+    *out_dict_name = std::move(dict_name);
+    return true;
+  }
   return false;
 }
 
-bool DictPrefixRecall::AcquireMappedTable(rime::Schema* schema,
-                                          const EffectiveLmConfig& cfg,
-                                          rime::an<rime::Table>* out_table) {
+bool DictPrefixRecall::AcquireTable(rime::Schema* schema,
+                                    const EffectiveLmConfig& cfg,
+                                    rime::an<rime::Table>* out_table) {
   if (!schema || !schema->config() || !out_table)
     return false;
   std::string ns;
@@ -123,6 +132,17 @@ bool DictPrefixRecall::AcquireMappedTable(rime::Schema* schema,
     cached_dict_name_ = dict_name;
     cached_table_ = tbl;
   }
+
+  *out_table = std::move(tbl);
+  return true;
+}
+
+bool DictPrefixRecall::AcquireMappedTable(rime::Schema* schema,
+                                          const EffectiveLmConfig& cfg,
+                                          rime::an<rime::Table>* out_table) {
+  rime::an<rime::Table> tbl;
+  if (!AcquireTable(schema, cfg, &tbl))
+    return false;
 
   auto* meta = tbl->metadata();
   if (!meta || !meta->string_table || meta->string_table_size == 0) {
@@ -205,9 +225,10 @@ std::vector<DictPrefixCandidate> DictPrefixRecall::Recall(
     }
   }
 
-  // S1: skip when lm.bin is loaded; in no-model fallback, probe 6 UTF-8
-  // lead-byte buckets using a stack query buffer.
-  if (!has_neural_model && suf.max_order >= 1) {
+  // S1: run in no-model fallback, or on 1-char contexts where S2/S3 don't
+  // exist (PredictionService rescores every dict-only match with GRU so rare
+  // UTF-8-order entries cannot hijack Top-K).
+  if ((!has_neural_model || suf.max_order == 1) && suf.max_order >= 1) {
     const std::string_view s1 = suf.s[0];
     static constexpr uint8_t kCjkLeadBytes[6] = {0xE4u, 0xE5u, 0xE6u,
                                                  0xE7u, 0xE8u, 0xE9u};
@@ -412,6 +433,123 @@ bool DictPrefixRecall::ProbeDictionaryWeighted(rime::Schema* schema,
 
   weighted_cache_[dict_name] = weighted;
   return weighted;
+}
+
+namespace {
+
+std::string NormalizeUntonedSyllable(std::string_view raw) {
+  // Drop auxiliary code suffix (e.g. "zhěng;xx" -> "zhěng").
+  const size_t semi = raw.find(';');
+  if (semi != std::string_view::npos) {
+    raw = raw.substr(0, semi);
+  }
+  std::string out;
+  out.reserve(raw.size());
+  size_t pos = 0;
+  uint32_t cp = 0;
+  while (DecodeNextUtf8(raw, &pos, &cp)) {
+    if (cp >= 'A' && cp <= 'Z') {
+      out.push_back(static_cast<char>(cp - 'A' + 'a'));
+    } else if (cp >= 'a' && cp <= 'z') {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp >= '0' && cp <= '9') {
+      // Ignore tone digits (e.g. wanxiang 7/8/9/0 or standard 1..5).
+      continue;
+    } else {
+      switch (cp) {
+        case 0x0101u:
+        case 0x00E1u:
+        case 0x01CEu:
+        case 0x00E0u:  // ā á ǎ à
+          out.push_back('a');
+          break;
+        case 0x0113u:
+        case 0x00E9u:
+        case 0x011Bu:
+        case 0x00E8u:  // ē é ě è
+          out.push_back('e');
+          break;
+        case 0x012Bu:
+        case 0x00EDu:
+        case 0x01D0u:
+        case 0x00ECu:  // ī í ǐ ì
+          out.push_back('i');
+          break;
+        case 0x014Du:
+        case 0x00F3u:
+        case 0x01D2u:
+        case 0x00F2u:  // ō ó ǒ ò
+          out.push_back('o');
+          break;
+        case 0x016Bu:
+        case 0x00FAu:
+        case 0x01D4u:
+        case 0x00F9u:  // ū ú ǔ ù
+          out.push_back('u');
+          break;
+        case 0x00FCu:
+        case 0x01D6u:
+        case 0x01D8u:
+        case 0x01DAu:
+        case 0x01DCu:
+          // ü ǖ ǘ ǚ ǜ
+          out.push_back('v');
+          break;
+        case 0x0144u:
+        case 0x0148u:
+        case 0x01F9u:  // ń ň ǹ
+          out.push_back('n');
+          break;
+        case 0x1E3Fu:  // ḿ
+          out.push_back('m');
+          break;
+        default:
+          // Ignore combining tone marks (U+0300..U+036F) & circled tone
+          // markers.
+          if ((cp >= 0x0300u && cp <= 0x036Fu) ||
+              (cp >= 0x2460u && cp <= 0x2469u)) {
+            continue;
+          }
+          break;
+      }
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+size_t DictPrefixRecall::CountUntonedSyllableDiffs(rime::Schema* schema,
+                                                   const EffectiveLmConfig& cfg,
+                                                   const rime::Code& a,
+                                                   const rime::Code& b) {
+  if (a == b)
+    return 0u;
+  if (a.size() != b.size()) {
+    const size_t diff =
+        a.size() > b.size() ? (a.size() - b.size()) : (b.size() - a.size());
+    return std::max<size_t>(1u, diff);
+  }
+  rime::an<rime::Table> tbl;
+  if (!schema || !AcquireTable(schema, cfg, &tbl)) {
+    size_t raw_diffs = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (a[i] != b[i])
+        ++raw_diffs;
+    }
+    return raw_diffs;
+  }
+  size_t diffs = 0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i] == b[i])
+      continue;
+    const std::string sa = NormalizeUntonedSyllable(tbl->GetSyllableById(a[i]));
+    const std::string sb = NormalizeUntonedSyllable(tbl->GetSyllableById(b[i]));
+    if (sa.empty() || sb.empty() || sa != sb) {
+      ++diffs;
+    }
+  }
+  return diffs;
 }
 
 void DictPrefixRecall::TrimMemory() {

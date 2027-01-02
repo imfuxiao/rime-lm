@@ -3,7 +3,7 @@ enable_language(C)
 set(lm_test_sources
   test_main.cc
   user_ngram_store_test.cc
-  gru_model_test.cc
+  lm3_model_test.cc
   prediction_api_test.cc
   grammar_compat_test.cc
 )
@@ -14,7 +14,8 @@ if(NOT BUILD_MERGED_PLUGINS)
     ../src/lm_config.cc
     ../src/user_ngram_store.cc
     ../src/dict_prefix_recall.cc
-    ../src/gru_model.cc
+    ../src/lm3_model.cc
+    ../src/neural_lattice_decoder.cc
     ../src/prediction_service.cc
     ../src/commit_observer.cc
     ../src/neural_grammar.cc

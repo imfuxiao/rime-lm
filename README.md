@@ -1,6 +1,15 @@
 # `rime-lm`
 
-`rime-lm` 是 `librime` 的可选语言模型与预测插件（模块名 `lm`）。默认关闭，开启后可提供下一词联想预测、一阶段 `grammar` 语义组词及二阶段 `lm_reranker` 候选重排能力。
+`rime-lm` 是 `librime` 的纯神经语言模型与预测插件（模块名 `lm`，专注运行时 C++ 推理功能代码，**不使用 `.gram` / `octagram` 模型**）。默认关闭，开启并加载 `RIMELM03` 模型文件 `lm.bin` 后，可提供上下文下一词联想预测、动态用户习惯学习（`user_lm.bin`）、整句神经词图组词（双向跨度前瞻与树注意力解码）及上下文候选重排能力。
+
+## 模型文件下载（`rime-lm-data`）
+
+本仓库仅包含 `lm` 插件的 C++ 功能实现代码，**不内置模型与语料数据**。配套的训练代码、语料流水线、评测工具及预训练好的 `lm.bin` 发布包位于独立仓库 **`rime-lm-data`**：
+
+- **CNB 国内高速下载**：<https://cnb.cool/ihsiao/rime-lm-data/-/releases>（直链：`https://cnb.cool/ihsiao/rime-lm-data/-/releases/download/v3.0.0/lm.bin`）
+- **GitHub Releases 下载**：<https://github.com/imfuxiao/rime-lm-data/releases>（直链：`https://github.com/imfuxiao/rime-lm-data/releases/latest/download/lm.bin`）
+
+下载 `lm.bin` 后放入 Rime 共享数据目录 `RimeSharedSupport/lm.bin`（或用户数据目录）即可使用。
 
 ## 构建方式
 
@@ -21,66 +30,34 @@ cmake -B build-merged -DBUILD_MERGED_PLUGINS=ON -DBUILD_LM_TESTS=OFF
 
 ```yaml
 lm:
-  enabled: false              # 总开关（默认 false）
-  enable_predict: true        # 是否启用下一词联想与用户习惯学习
-  enable_grammar: true        # 是否启用一阶段 grammar 整句组词
-  enable_reranker: true       # 是否启用二阶段 lm_reranker 整句重排
-  auto_learn_commits: true    # 是否自动监听上屏记录学习（宿主主动调用学习 API 时可设为 false）
+  enabled: false              # 总开关（默认 false，关闭时零文件打开、零额外内存开销）
+  enable_predict: true        # 是否启用下一词联想预测与预测选词学习
+  enable_grammar: true        # 是否启用整句神经组词（接管标准翻译器词图解码与 rime::Grammar 接口，无需 .gram 模型）
+  enable_reranker: true       # 是否启用候选重排过滤器（用于非标准翻译器或显式挂载 lm_reranker 的方案）
+  auto_learn_commits: true    # 是否自动监听上屏记录学习（宿主主动调用学习 API 时建议设为 false）
 
-  model: lm.bin               # 语言模型文件路径（相对用户/共享数据目录，或绝对路径）
+  model: lm.bin               # 神经语言模型文件路径（RIMELM03 格式，相对共享/用户数据目录，或绝对路径）
   user_db: user_lm.bin        # 用户习惯数据文件路径（相对用户数据目录，或绝对路径）
   dictionary: ""              # 可选：指定主词典名，留空自动读取 translator/dictionary
   dict_weighted: auto         # 词典权重模式：auto | true | false
 
-  max_predictions: 8          # 单次返回的最大预测候选数
+  max_predictions: 8          # 单次返回的最大预测候选数（1..32）
   user_weight: 1.5            # 用户习惯权重（设为 0.0 关闭）
-  dict_prefix_weight: 0.8     # 词典前缀补全权重（设为 0.0 关闭）
-  grammar_scale: 1.5          # 一阶段组词打分缩放系数
-  rerank_top_k: 6             # 二阶段重排同区间候选数量上限（2..12）
-  rerank_scale: 1.5           # 二阶段重排打分缩放系数
+  dict_prefix_weight: 0.8     # 联想预测中的词典前缀补全权重（设为 0.0 关闭）
+  grammar_scale: 1.5          # rime::Grammar（Poet 种子/回退路径）打分缩放系数；主词图解码使用 lm.bin 内置校准权重
+  rerank_top_k: 6             # lm_reranker 过滤器同区间候选数量上限（2..12）
+  rerank_scale: 1.5           # 上下文重排打分缩放系数（作用于单字同音/形码重码/触屏纠错重排及 lm_reranker）
 ```
 
-### 在方案中配合整句重排
+### 在方案中启用
 
-若输入方案使用音码整句翻译器，可在 `<schema>.custom.yaml` 中按需补充以下配置：
+使用标准 `script_translator`、`r10n_translator` 或 `table_translator` 的输入方案**无需配置 `grammar/language` 或安装 `.gram` 文件**，只需开启 `lm/enabled: true` 即可自动接管整句神经组词（默认遵循 Rime 原生行为，仅第 1 个候选项为整句组词，第 2 个候选起保留前缀词组与单字以便分步选词）：
 
 ```yaml
 patch:
   lm/enabled: true
-  translator/max_sentences: 4
-  translator/sentence_cutoff_threshold: 2.0
-  engine/filters/+:
-    - lm_reranker
 ```
 
-> 说明：`grammar` 组件的归属取决于构建方式。
-> - 静态合并构建（`BUILD_MERGED_PLUGINS=ON` 且同时编入 `octagram`）：启用 `lm/enable_grammar` 且 `model` 文件存在时由 `lm` 接管 `grammar`；未启用或模型文件不存在时回退到方案原有的 `octagram`。
-> - 动态插件构建：若 `grammar` 已被其他插件（如 `octagram`）注册，`lm` 不会覆盖它，仅提供预测 API 与 `lm_reranker`。
-
-## 宿主 C API 配置方式（可选）
-
-移动端或自定义前端也可在创建 Rime 会话前通过 `src/lm_predict_api.h` 注入运行期配置，无需修改方案 YAML：
-
-```c
-#include "lm_predict_api.h"
-
-RimeLmRuntimeOptions opts;
-rime_lm_init_runtime_options(&opts);
-opts.enabled = 1;
-opts.enable_predict = 1;
-opts.enable_grammar = 1;
-opts.enable_reranker = 1;
-opts.auto_learn_commits = 0;
-opts.model_path = "/path/to/lm.bin";
-opts.user_db_path = "/path/to/user_lm.bin";
-rime_lm_configure(&opts);
-```
-
-常用接口详见 `src/lm_predict_api.h`：
-
-- `rime_lm_configure` / `rime_lm_is_enabled`：全局开关与路径配置
-- `rime_lm_predict_next_words`：根据光标前文本查询下一词预测候选
-- `rime_lm_learn_predicted_word` / `rime_lm_record_bypass_commit`：上屏学习与旁路上屏历史记录
-- `rime_lm_adjust_predicted_word`：候选升权、降权、置顶、屏蔽与重置
-- `rime_lm_flush_user_db` / `rime_lm_trim_memory`：用户习惯刷盘与低内存释放
-- `rime_lm_export_user_tsv` / `rime_lm_import_user_tsv`：用户习惯 TSV 导出与导入
+> 说明：
+> - 无论动态插件构建还是静态合并构建，`lm` 都会直接接管注册 `script_translator`、`r10n_translator`、`table_translator` 并在翻译器层完成 `RIMELM03` 整句词图解码，同时自动跳过重复的二阶段 `lm_reranker` 过滤。
+> - `lm` 开启 `enable_grammar` 时完全由 `lm.bin` + `user_lm.bin` 独立评分，**不会加载或混用任何 `.gram` 文件**。仅在静态合并构建（`BUILD_MERGED_PLUGINS=ON` 且同时编入 `octagram`）且 `lm` 未启用（或 `enable_grammar: false`）时，才会按需回退透传给方案原有的 `octagram`。

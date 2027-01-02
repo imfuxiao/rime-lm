@@ -133,6 +133,19 @@ TEST_F(PredictionApiTest, SessionZeroPredictLearnAdjustAndTrimRecovery) {
   const auto* lm_api = reinterpret_cast<const RimeLmApi*>(mod->get_api());
   ASSERT_NE(lm_api, nullptr);
   EXPECT_TRUE(lm_api->is_lm_enabled());
+  ASSERT_NE(lm_api->record_bypass_commit, nullptr);
+
+  // Verify record_bypass_commit is wired through RimeLmApi and updates
+  // session commit_history even when auto_learn_commits == 0.
+  {
+    RimeSessionId sid = rime::Service::instance().CreateSession();
+    ASSERT_NE(sid, 0u);
+    auto sess = rime::Service::instance().GetSession(sid);
+    ASSERT_TRUE(sess);
+    ASSERT_TRUE(lm_api->record_bypass_commit(sid, "上海"));
+    EXPECT_EQ(sess->context()->commit_history().latest_text(), "上海");
+    rime::Service::instance().DestroySession(sid);
+  }
 
   ASSERT_TRUE(lm_api->learn_predicted_word(0, "我去北京", "故宫", false));
   ASSERT_TRUE(lm_api->learn_predicted_word(0, "我去北京", "长城", true));
@@ -171,12 +184,7 @@ TEST_F(PredictionApiTest,
   Vocabulary vocab;
   const double unweighted = std::log(static_cast<double>(DBL_EPSILON));
   auto add_word = [&](const std::string& text, double w) {
-    ShortDictEntry e;
-    e.text = text;
-    e.weight = w;
-    e.code.push_back(0);
-    e.code.push_back(1);
-    vocab.LocateEntries(e.code)->push_back(std::move(e));
+    ASSERT_TRUE(test_util::AddTestVocabEntry(&vocab, text, {0, 1}, w));
   };
 
   // 30 entries whose 2nd char is in U+4E00..U+4FFF (UTF-8 lead byte 0xE4).
@@ -187,7 +195,7 @@ TEST_F(PredictionApiTest,
   }
   add_word("中国", unweighted);  // 国 = U+56FD (0xE5)
   add_word("中文", unweighted);  // 文 = U+6587 (0xE6)
-  vocab.SortHomophones();
+  test_util::SortTestVocabulary(&vocab);
 
   auto table = rime::New<Table>(table_path);
   ASSERT_TRUE(table->Build(syllabary, vocab, 32));
@@ -516,6 +524,172 @@ TEST_F(PredictionApiTest,
   ASSERT_GE(rime_lm_predict_next_words(0, "明天", cands, 8), 1u);
   EXPECT_EQ(std::string(cands[0].text), "下雨");
   EXPECT_EQ(rime_lm_predict_next_words(0, "天气", cands, 8), 0u);
+}
+
+TEST_F(PredictionApiTest,
+       DictPrefixRecallScoredByGruCannotHijackNeuralTopKAndPenalizesEcho) {
+  const std::string dict_name = "lm_dict_fusion_guard";
+  const rime::path table_path(dict_name + ".table.bin");
+  const rime::path prism_path(dict_name + ".prism.bin");
+
+  Syllabary syllabary{"bei", "jing", "a", "b"};
+  Vocabulary vocab;
+  const double unweighted = std::log(static_cast<double>(DBL_EPSILON));
+  ASSERT_TRUE(
+      test_util::AddTestVocabEntry(&vocab, "北京一七一中", {0, 1, 2, 3}, unweighted));
+  ASSERT_TRUE(
+      test_util::AddTestVocabEntry(&vocab, "北京一五九中", {0, 1, 2, 3}, unweighted));
+  ASSERT_TRUE(
+      test_util::AddTestVocabEntry(&vocab, "北京一六一中", {0, 1, 2, 3}, unweighted));
+  ASSERT_TRUE(
+      test_util::AddTestVocabEntry(&vocab, "北京大学", {0, 1, 2, 3}, unweighted));
+  test_util::SortTestVocabulary(&vocab);
+
+  auto table = rime::New<Table>(table_path);
+  ASSERT_TRUE(table->Build(syllabary, vocab, 4));
+  ASSERT_TRUE(table->Save());
+  ASSERT_TRUE(table->Load());
+
+  Script script;
+  for (const auto& syl : syllabary)
+    script.AddSyllable(syl);
+  auto prism = rime::New<Prism>(prism_path);
+  ASSERT_TRUE(prism->Build(syllabary, &script));
+  ASSERT_TRUE(prism->Save());
+
+  auto model_path = dir_ / "fusion_lm.bin";
+  // Synthetic weights have random dot-product spread ~[-5, +5], so place
+  // controlled test biases clearly above/below the random dot noise floor.
+  ASSERT_TRUE(test_util::WriteSyntheticLmBin(
+      model_path, {"一", "七", "五", "九", "六"},
+      {
+          {"大学", 16.0f},
+          {"开心", 12.0f},
+          {"北京", 10.0f},  // exact 2-char echo of context "北京" (-2.5 penalty)
+          {"一", -12.0f},
+      }));
+  const std::string model_str = model_path.string();
+  RimeLmRuntimeOptions opts{};
+  rime_lm_init_runtime_options(&opts);
+  opts.enabled = 1;
+  opts.max_predictions = 12;
+  opts.dict_prefix_weight = 0.8f;
+  opts.model_path = model_str.c_str();
+  opts.user_db_path = db_path_.c_str();
+  ASSERT_TRUE(rime_lm_configure(&opts));
+
+  auto* cfg = new rime::Config();
+  cfg->SetString("translator/dictionary", dict_name);
+  auto* schema = new rime::Schema("lm_fusion_schema", cfg);
+  RimeSessionId sid = rime::Service::instance().CreateSession();
+  ASSERT_NE(sid, 0u);
+  auto sess = rime::Service::instance().GetSession(sid);
+  ASSERT_TRUE(sess);
+  sess->ApplySchema(schema);
+
+  RimeLmPredictCandidate cands[12]{};
+  const size_t n = rime_lm_predict_next_words(sid, "北京", cands, 12);
+  ASSERT_GE(n, 3u);
+  // Co-confirmed "大学" wins #1; strong neural "开心" beats rare 0xE4 dict
+  // junk ("一七一中" etc.), and exact 2-char echo "北京" is penalized below both.
+  EXPECT_EQ(std::string(cands[0].text), "大学");
+  int idx_kaixin = -1;
+  int idx_beijing = -1;
+  int idx_junk = -1;
+  for (size_t i = 0; i < n; ++i) {
+    const std::string t(cands[i].text);
+    if (t == "开心")
+      idx_kaixin = static_cast<int>(i);
+    if (t == "北京")
+      idx_beijing = static_cast<int>(i);
+    if (t == "一七一中" || t == "一五九中" || t == "一六一中") {
+      if (idx_junk < 0)
+        idx_junk = static_cast<int>(i);
+    }
+  }
+  ASSERT_GE(idx_kaixin, 0);
+  if (idx_junk >= 0) {
+    EXPECT_LT(idx_kaixin, idx_junk)
+        << "Rare 0xE4 dict suffix must not outrank strong neural candidate";
+  }
+  if (idx_beijing >= 0) {
+    EXPECT_LT(idx_kaixin, idx_beijing)
+        << "Multi-char context echo should be penalized below neural Top-K";
+  }
+
+  rime::Service::instance().DestroySession(sid);
+  table->Close();
+  std::error_code ec;
+  std::filesystem::remove(table_path, ec);
+  std::filesystem::remove(prism_path, ec);
+}
+
+TEST_F(PredictionApiTest,
+       PmiLiftsContentWordsCapsSingleCharStopwordsAndRollsOutTwoStepPhrase) {
+  auto model_path = dir_ / "pmi_rollout_lm.bin";
+  // Four generic single-char stopwords (unigram > -5.2) vs informative content
+  // words (unigram ~ -9.0) and a tight 2-step sequence ("去" -> "吃饭").
+  // Keep biases self-normalized (<= 0.0) so RolloutTwoStepPhrases triggers.
+  ASSERT_TRUE(test_util::WriteSyntheticLmBinFull(
+      model_path,
+      {"的", "了", "也", "就", "充电", "屏幕", "吃饭", "手机"},
+      {
+          {"的", -1.4f},
+          {"了", -1.5f},
+          {"也", -1.6f},
+          {"就", -1.7f},
+          {"去", -1.1f},
+          {"吃饭", -0.9f},
+          {"充电", -2.2f},
+          {"屏幕", -2.3f},
+      },
+      {
+          {"的", -3.0f},
+          {"了", -3.4f},
+          {"也", -4.2f},
+          {"就", -4.3f},
+          {"去", -5.5f},
+          {"吃饭", -8.5f},
+          {"充电", -9.2f},
+          {"屏幕", -9.0f},
+      },
+      {},
+      0.00005f));
+
+  const std::string model_str = model_path.string();
+  RimeLmRuntimeOptions opts{};
+  rime_lm_init_runtime_options(&opts);
+  opts.enabled = 1;
+  opts.max_predictions = 6;
+  opts.model_path = model_str.c_str();
+  opts.user_db_path = db_path_.c_str();
+  ASSERT_TRUE(rime_lm_configure(&opts));
+
+  RimeLmPredictCandidate cands[6]{};
+  const size_t n = rime_lm_predict_next_words(0, "手机", cands, 6);
+  ASSERT_EQ(n, 6u);
+
+  int stop_count = 0;
+  bool found_charge = false;
+  bool found_screen = false;
+  bool found_rollout = false;
+  for (size_t i = 0; i < n; ++i) {
+    const std::string t(cands[i].text);
+    if (t == "的" || t == "了" || t == "也" || t == "就")
+      ++stop_count;
+    if (t == "充电")
+      found_charge = true;
+    if (t == "屏幕")
+      found_screen = true;
+    if (t == "去吃饭")
+      found_rollout = true;
+  }
+  EXPECT_LE(stop_count, 2)
+      << "Generic 1-char stopwords must be capped at <= 2 in Top-6 bar";
+  EXPECT_TRUE(found_charge) << "PMI should lift informative '充电' into Top-6";
+  EXPECT_TRUE(found_screen) << "PMI should lift informative '屏幕' into Top-6";
+  EXPECT_TRUE(found_rollout)
+      << "2-step rollout should synthesize tight phrase '去吃饭'";
 }
 
 }  // namespace

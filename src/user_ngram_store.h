@@ -9,6 +9,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/types.h>
+#endif
 #include <rime_api.h>
 #include <rime/common.h>
 #include "lm_format.h"
@@ -41,6 +44,7 @@ class RIME_DLL UserNgramStore {
   bool Open(const rime::path& db_path);
   void Close();
   bool IsOpen() const { return base_ != nullptr; }
+  bool HasActiveEntries() const;
   const rime::path& db_path() const { return db_path_; }
 
   bool Flush();
@@ -67,7 +71,9 @@ class RIME_DLL UserNgramStore {
  private:
   bool InitHeaderUnderLock();
   void RebuildGlobalBloom();
+  void SyncGlobalBloomToHeaderUnderLock();
   void AddGlobalBloom(std::string_view word);
+  void AddGlobalBloomToHeaderUnderLock(std::string_view word);
   bool MayBeGloballyBlocked(std::string_view word) const;
 
   UserLmHeader* header() const {
@@ -110,6 +116,8 @@ class RIME_DLL UserNgramStore {
   void* map_handle_ = nullptr;
 #else
   int fd_ = -1;
+  dev_t mapped_dev_ = 0;
+  ino_t mapped_ino_ = 0;
 #endif
   uint8_t* base_ = nullptr;
   std::array<uint64_t, 4> global_bloom_{};

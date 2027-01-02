@@ -9,6 +9,15 @@
 #include <cstring>
 #include <string_view>
 
+#if defined(__aarch64__) && !defined(_MSC_VER)
+#include <arm_acle.h>
+#if defined(__linux__)
+#include <sys/auxv.h>
+#ifndef HWCAP_CRC32
+#define HWCAP_CRC32 (1UL << 7)
+#endif
+#endif
+#endif
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -16,58 +25,17 @@
 namespace rime::lm {
 
 // ============================================================================
-// Binary Format: Static Micro-GRU Model (lm.bin)
+// Common Constants & Shared Table Entries for RIMELM03 (lm.bin) & user_lm.bin
 // ============================================================================
 
-constexpr char kLmModelMagic[8] = {'R', 'I', 'M', 'E', 'L', 'M', '0', '1'};
-constexpr uint32_t kLmModelVersion = 1;
 constexpr uint32_t kLmModelEndian = 0x01020304u;
-constexpr uint32_t kLmDefaultVocabSize = 16384u;
-constexpr uint32_t kLmEmbedDim = 128u;
-constexpr uint32_t kLmHiddenDim = 256u;
-constexpr uint32_t kLmNumLayers = 2u;
 constexpr size_t kLmAlign64 = 64u;
-constexpr float kLmUnkMaxUnigramLogp = -12.5f;
-constexpr float kLmDefaultKappaCohesion = 2.82f;
-constexpr float kLmOovTailCap = -0.6f;
 
-enum LmModelFlags : uint32_t {
-  kLmFlagSelfNormalized = 1u << 0,
-  kLmFlagWeightTied = 1u << 1,
-  kLmFlagPerChannelInt8 = 1u << 2,
-  kLmFlagHasS2tTable = 1u << 3,
+enum LmAssocTokenFlags : uint8_t {
+  kLmAssocFlagStopword = 1u << 0,
+  kLmAssocFlagConversationalPhrase = 1u << 1,
+  kLmAssocFlagProperOrIdiom = 1u << 2,
 };
-
-struct LmModelHeader {
-  char magic[8];         // offset 0..8
-  uint32_t version;      // offset 8..12
-  uint32_t endian;       // offset 12..16
-  uint32_t flags;        // offset 16..20
-  uint32_t file_crc32;   // offset 20..24: IEEE CRC32 of [128..total_file_size)
-  uint32_t vocab_size;   // offset 24..28: default 16384
-  uint32_t embed_dim;    // offset 28..32: default 128
-  uint32_t hidden_dim;   // offset 32..36: default 256
-  uint32_t num_layers;   // offset 36..40: default 2
-  uint64_t trie_offset;  // offset 40..48: 64B aligned embedded marisa::Trie
-  uint64_t trie_size;    // offset 48..56: bytes of embedded marisa::Trie
-  uint64_t vocab_stats_offset;   // offset 56..64: vocab_bias_fp16[V] +
-                                 // unigram_logp_fp16[V]
-  uint64_t vocab_matrix_offset;  // offset 64..72: int8 Q_vocab[V][E] + 64B
-                                 // aligned scale_fp16[V]
-  uint64_t gru_layers_offset;    // offset 72..80: Layer0..L-1 (W_ih + W_hh)
-  uint64_t
-      proj_out_offset;   // offset 80..88: int8 W_proj_out[E][H] + scale_fp16[E]
-  uint64_t norm_offset;  // offset 88..96: float rms_norm_weight[E]
-  uint64_t s2t_table_offset;  // offset 96..104: s2t_pairs + t2s_pairs
-  uint64_t
-      s2t_phrase_offset;  // offset 104..112: LmS2tPhraseEntry[s2t_phrase_count]
-  uint64_t total_file_size;   // offset 112..120: expected exact file size
-  uint16_t s2t_pair_count;    // offset 120..122
-  uint16_t t2s_pair_count;    // offset 122..124
-  uint16_t s2t_phrase_count;  // offset 124..126
-  uint16_t reserved_u16;      // offset 126..128
-};
-static_assert(sizeof(LmModelHeader) == 128, "LmModelHeader size mismatch");
 
 struct LmCharMapPair {
   uint16_t src_bmp;  // offset 0..2: sorted ascending by src_bmp
@@ -101,16 +69,19 @@ enum UserTargetFlags : uint8_t {
 };
 
 struct UserLmHeader {
-  char magic[8];              // offset 0..8
-  uint32_t version;           // offset 8..12
-  uint32_t endian;            // offset 12..16
-  uint32_t bucket_count;      // offset 16..20: 256
-  uint32_t ways_per_bucket;   // offset 20..24: 4
-  uint32_t global_tick;       // offset 24..28: monotonic logical clock
-  uint32_t active_slots;      // offset 28..32
-  uint64_t updated_epoch_ms;  // offset 32..40
-  uint8_t reserved[216];  // offset 40..256: aligns to 256B so no slot straddles
-                          // 4K/16K page
+  char magic[8];               // offset 0..8
+  uint32_t version;            // offset 8..12
+  uint32_t endian;             // offset 12..16
+  uint32_t bucket_count;       // offset 16..20: 256
+  uint32_t ways_per_bucket;    // offset 20..24: 4
+  uint32_t global_tick;        // offset 24..28: monotonic logical clock
+  uint32_t active_slots;       // offset 28..32
+  uint64_t updated_epoch_ms;   // offset 32..40
+  uint32_t global_block_epoch; // offset 40..44: cross-process global block epoch
+  uint32_t reserved_pad;       // offset 44..48
+  uint64_t global_bloom[4];    // offset 48..80: MAP_SHARED 256-bit global block bloom
+  uint8_t reserved[176];       // offset 80..256: aligns to 256B so no slot straddles
+                               // 4K/16K page
 };
 static_assert(sizeof(UserLmHeader) == 256, "UserLmHeader size mismatch");
 
@@ -157,54 +128,22 @@ static_assert(4096u % sizeof(UserNgramSlot) == 0 &&
               "UserNgramSlot must divide 4KB and 16KB OS pages evenly");
 
 // ============================================================================
-// Runtime Static Arena (Exact 192.0 KB = 12 * 16 KB pages, 0 page tail waste)
+// Per-Turn Poet Fallback Context Budgets (used when touch rescue invokes Poet)
 // ============================================================================
 
-constexpr size_t kContextCacheSlots = 96u;
-constexpr size_t kMaxNewContextsPerTurn = 48u;
+constexpr size_t kMaxNewContextsPerTurn = 224u;
+constexpr size_t kMaxSpeculativeNewContextsPerTurn = 48u;
 
-struct alignas(64) ContextCacheSlot {
-  uint64_t key_hash;                            // offset 0..8
-  uint32_t lru_tick;                            // offset 8..12
-  float u_scale;                                // offset 12..16
-  uint16_t h_fp16[kLmNumLayers][kLmHiddenDim];  // offset 16..1040 (1024 B)
-  int8_t u_q[kLmEmbedDim];  // offset 1040..1168 (128 B, 16B aligned)
-  uint8_t valid;            // offset 1168..1169
-  uint8_t reserved[47];     // offset 1169..1216
-};
-static_assert(sizeof(ContextCacheSlot) == 1216u,
-              "ContextCacheSlot must be 1216 B");
-static_assert(sizeof(ContextCacheSlot) % 64u == 0,
-              "ContextCacheSlot must be 64B aligned");
-static_assert(offsetof(ContextCacheSlot, u_q) == 1040u, "u_q offset mismatch");
-static_assert(offsetof(ContextCacheSlot, u_q) % 16u == 0,
-              "u_q must be 16B aligned");
+// ============================================================================
+// Deterministic Token-Sequence Hashing (SplitMix64)
+// ============================================================================
 
-struct alignas(64) LmScratchBuffer {
-  alignas(64) float gates_x[3 * kLmHiddenDim];           // 3072 B
-  alignas(64) float gates_h[3 * kLmHiddenDim];           // 3072 B
-  alignas(64) float h_curr[kLmNumLayers][kLmHiddenDim];  // 2048 B
-  alignas(64) float u_fp32[kLmEmbedDim];                 // 512 B
-  alignas(64) int8_t act_q[kLmHiddenDim];                // 256 B
-  uint64_t last_pred_ctx_hash;                           // 8 B
-  uint32_t last_pred_valid;                              // 4 B
-  uint32_t lru_clock;                                    // 4 B
-  uint16_t h_pred_fp16[kLmNumLayers][kLmHiddenDim];      // 1024 B
-  uint16_t token_ids[128];                               // 256 B
-  uint8_t pad[14336u - 10256u];                          // 4080 B
-};
-static_assert(sizeof(LmScratchBuffer) == 14336u,
-              "LmScratchBuffer must be 14.0 KB");
-
-struct alignas(64) LmArena {
-  ContextCacheSlot
-      slots[kContextCacheSlots];  // 96 * 1216 = 116,736 B (114.0 KB)
-  alignas(
-      64) float logits[kLmDefaultVocabSize];  // 16384 * 4 = 65,536 B (64.0 KB)
-  LmScratchBuffer scratch;                    // 14,336 B (14.0 KB)
-};
-static_assert(sizeof(LmArena) == 196608u,
-              "LmArena must be exactly 192.0 KB (12 * 16KB)");
+inline constexpr uint64_t SplitMix64(uint64_t x) {
+  x += 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31);
+}
 
 // ============================================================================
 // Portable Alignment, Hashing, CRC32 & IEEE-754 FP16 Utilities
@@ -237,7 +176,7 @@ inline uint64_t HashOrderAndContext(uint8_t order, std::string_view ctx_text) {
   return Fnv1a64(ctx_text.data(), ctx_text.size(), h);
 }
 
-inline uint32_t Crc32Ieee(const uint8_t* data, size_t len) {
+inline uint32_t Crc32IeeeScalar(const uint8_t* data, size_t len) {
   static const std::array<uint32_t, 256> kTable = []() {
     std::array<uint32_t, 256> tbl{};
     for (uint32_t i = 0; i < 256; ++i) {
@@ -254,6 +193,54 @@ inline uint32_t Crc32Ieee(const uint8_t* data, size_t len) {
     crc = kTable[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
   }
   return crc ^ 0xFFFFFFFFu;
+}
+
+#if defined(__aarch64__) && !defined(_MSC_VER)
+__attribute__((target("crc"))) inline uint32_t Crc32IeeeArm64Hw(
+    const uint8_t* data,
+    size_t len) {
+  uint32_t crc = 0xFFFFFFFFu;
+  size_t i = 0;
+  for (; i + 32 <= len; i += 32) {
+    uint64_t v0, v1, v2, v3;
+    std::memcpy(&v0, data + i, 8);
+    std::memcpy(&v1, data + i + 8, 8);
+    std::memcpy(&v2, data + i + 16, 8);
+    std::memcpy(&v3, data + i + 24, 8);
+    crc = __crc32d(crc, v0);
+    crc = __crc32d(crc, v1);
+    crc = __crc32d(crc, v2);
+    crc = __crc32d(crc, v3);
+  }
+  for (; i + 8 <= len; i += 8) {
+    uint64_t v = 0;
+    std::memcpy(&v, data + i, 8);
+    crc = __crc32d(crc, v);
+  }
+  for (; i < len; ++i) {
+    crc = __crc32b(crc, data[i]);
+  }
+  return crc ^ 0xFFFFFFFFu;
+}
+#endif
+
+inline uint32_t Crc32Ieee(const uint8_t* data, size_t len) {
+#if defined(__aarch64__) && !defined(_MSC_VER)
+#if defined(__APPLE__)
+  return Crc32IeeeArm64Hw(data, len);
+#elif defined(__linux__)
+  static const bool kHasHwCrc32 =
+      (::getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+  if (kHasHwCrc32) {
+    return Crc32IeeeArm64Hw(data, len);
+  }
+  return Crc32IeeeScalar(data, len);
+#else
+  return Crc32IeeeScalar(data, len);
+#endif
+#else
+  return Crc32IeeeScalar(data, len);
+#endif
 }
 
 inline float Fp16ToFp32(uint16_t h) {

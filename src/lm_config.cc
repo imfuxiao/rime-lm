@@ -231,25 +231,35 @@ bool LmConfigManager::ConfigureFromHost(const RimeLmRuntimeOptions* options) {
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
+  const int8_t host_state = next.enabled ? 1 : 0;
   host_ = std::move(next);
   yaml_cache_.valid = false;
+  reset_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  fast_host_enabled_.store(host_state, std::memory_order_release);
   return true;
 }
 
 bool LmConfigManager::IsGloballyEnabled() const {
-  HostOverride snap;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    snap = host_;
-  }
-  if (snap.active) {
-    return snap.enabled;
+  const int8_t fast = fast_host_enabled_.load(std::memory_order_acquire);
+  if (fast >= 0) {
+    return fast != 0;
   }
   const PartialYamlLmConfig fallback = GetFallbackGlobalYaml();
   return fallback.enabled.value_or(false);
 }
 
-EffectiveLmConfig LmConfigManager::Resolve(rime::Config* schema_config) const {
+PartialYamlLmConfig LmConfigManager::ExtractSchemaYaml(
+    rime::Config* schema_config) const {
+  PartialYamlLmConfig schema_yaml;
+  if (schema_config) {
+    MergeFromConfig(schema_config, &schema_yaml);
+  }
+  return schema_yaml;
+}
+
+EffectiveLmConfig LmConfigManager::ResolveWithCachedYaml(
+    const PartialYamlLmConfig& schema_yaml,
+    bool has_schema_yaml) const {
   HostOverride snap;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -278,17 +288,16 @@ EffectiveLmConfig LmConfigManager::Resolve(rime::Config* schema_config) const {
     eff.user_weight = snap.user_weight >= 0.0f ? snap.user_weight : 1.5f;
     eff.dict_prefix_weight =
         snap.dict_prefix_weight >= 0.0f ? snap.dict_prefix_weight : 0.8f;
-    eff.grammar_scale = snap.grammar_scale >= 0.0f ? snap.grammar_scale : 1.0f;
-    eff.rerank_scale = snap.rerank_scale >= 0.0f ? snap.rerank_scale : 1.0f;
-    eff.model_spec = snap.model_path.empty() ? "lm.bin" : snap.model_path;
+    eff.grammar_scale = snap.grammar_scale >= 0.0f ? snap.grammar_scale : 1.5f;
+    eff.rerank_scale = snap.rerank_scale >= 0.0f ? snap.rerank_scale : 1.5f;
+    eff.model_spec =
+        snap.model_path.empty() ? "lm.bin" : snap.model_path;
     eff.user_db_spec =
         snap.user_db_path.empty() ? "user_lm.bin" : snap.user_db_path;
 
     // Respect per-schema explicit opt-out and schema-specific dictionary/weight
     // settings.
-    if (schema_config) {
-      PartialYamlLmConfig schema_yaml;
-      MergeFromConfig(schema_config, &schema_yaml);
+    if (has_schema_yaml) {
       if (schema_yaml.enabled.has_value() && !*schema_yaml.enabled) {
         eff.enabled = false;
         eff.enable_predict = false;
@@ -322,8 +331,26 @@ EffectiveLmConfig LmConfigManager::Resolve(rime::Config* schema_config) const {
     }
   } else {
     PartialYamlLmConfig yaml = GetFallbackGlobalYaml();
-    if (schema_config) {
-      MergeFromConfig(schema_config, &yaml);
+    if (has_schema_yaml) {
+      auto merge_opt = [](const auto& src, auto* dst) {
+        if (src.has_value())
+          *dst = src;
+      };
+      merge_opt(schema_yaml.enabled, &yaml.enabled);
+      merge_opt(schema_yaml.enable_predict, &yaml.enable_predict);
+      merge_opt(schema_yaml.enable_grammar, &yaml.enable_grammar);
+      merge_opt(schema_yaml.enable_reranker, &yaml.enable_reranker);
+      merge_opt(schema_yaml.auto_learn_commits, &yaml.auto_learn_commits);
+      merge_opt(schema_yaml.max_predictions, &yaml.max_predictions);
+      merge_opt(schema_yaml.rerank_top_k, &yaml.rerank_top_k);
+      merge_opt(schema_yaml.user_weight, &yaml.user_weight);
+      merge_opt(schema_yaml.dict_prefix_weight, &yaml.dict_prefix_weight);
+      merge_opt(schema_yaml.grammar_scale, &yaml.grammar_scale);
+      merge_opt(schema_yaml.rerank_scale, &yaml.rerank_scale);
+      merge_opt(schema_yaml.dict_weighted, &yaml.dict_weighted);
+      merge_opt(schema_yaml.dictionary, &yaml.dictionary);
+      merge_opt(schema_yaml.model, &yaml.model);
+      merge_opt(schema_yaml.user_db, &yaml.user_db);
     }
     if (!yaml.enabled.value_or(false)) {
       eff.enabled = false;
@@ -352,11 +379,11 @@ EffectiveLmConfig LmConfigManager::Resolve(rime::Config* schema_config) const {
     eff.grammar_scale =
         yaml.grammar_scale.has_value()
             ? std::max(0.0f, static_cast<float>(*yaml.grammar_scale))
-            : 1.0f;
+            : 1.5f;
     eff.rerank_scale =
         yaml.rerank_scale.has_value()
             ? std::max(0.0f, static_cast<float>(*yaml.rerank_scale))
-            : 1.0f;
+            : 1.5f;
     if (yaml.dict_weighted.has_value()) {
       eff.dict_weighted = *yaml.dict_weighted;
     }
@@ -376,10 +403,19 @@ EffectiveLmConfig LmConfigManager::Resolve(rime::Config* schema_config) const {
   return eff;
 }
 
+EffectiveLmConfig LmConfigManager::Resolve(rime::Config* schema_config) const {
+  if (schema_config) {
+    return ResolveWithCachedYaml(ExtractSchemaYaml(schema_config), true);
+  }
+  return ResolveWithCachedYaml(PartialYamlLmConfig{}, false);
+}
+
 void LmConfigManager::ResetForTesting() {
   std::lock_guard<std::mutex> lock(mutex_);
   host_ = HostOverride{};
   yaml_cache_ = FallbackYamlCache{};
+  reset_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  fast_host_enabled_.store(-1, std::memory_order_release);
 }
 
 void LmConfigManager::InvalidateYamlCacheForTesting() {
@@ -396,8 +432,8 @@ rime::path LmConfigManager::ResolveModelPath(const std::string& spec) {
   }
   const auto& deployer = rime::Service::instance().deployer();
   const rime::path dirs[] = {
-      deployer.user_data_dir,
       deployer.shared_data_dir,
+      deployer.user_data_dir,
       deployer.prebuilt_data_dir,
       deployer.staging_dir,
   };
@@ -406,7 +442,7 @@ rime::path LmConfigManager::ResolveModelPath(const std::string& spec) {
     if (dir.empty())
       continue;
     rime::path candidate = dir / spec;
-    if (std::filesystem::exists(candidate, ec)) {
+    if (std::filesystem::is_regular_file(candidate, ec)) {
       return candidate;
     }
   }

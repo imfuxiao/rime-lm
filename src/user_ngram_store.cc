@@ -19,6 +19,9 @@
 #include "lm_text_utils.h"
 
 #if defined(_WIN32)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#endif
 #include <windows.h>
 #else
 #include <cerrno>
@@ -79,10 +82,35 @@ inline void AtomicStoreU32(uint32_t* p, uint32_t v) {
 #endif
 }
 
+inline uint64_t AtomicLoadU64(const uint64_t* p,
+                              std::memory_order order = std::memory_order_acquire) {
+#if defined(_MSC_VER)
+  return reinterpret_cast<const std::atomic<uint64_t>*>(p)->load(order);
+#else
+  const int mem = (order == std::memory_order_relaxed) ? __ATOMIC_RELAXED
+                                                       : __ATOMIC_ACQUIRE;
+  return __atomic_load_n(p, mem);
+#endif
+}
+
+inline void AtomicStoreU64(uint64_t* p,
+                           uint64_t v,
+                           std::memory_order order = std::memory_order_release) {
+#if defined(_MSC_VER)
+  reinterpret_cast<std::atomic<uint64_t>*>(p)->store(v, order);
+#else
+  const int mem = (order == std::memory_order_relaxed) ? __ATOMIC_RELAXED
+                                                       : __ATOMIC_RELEASE;
+  __atomic_store_n(p, v, mem);
+#endif
+}
+
 inline void CpuYield() {
 #if defined(__aarch64__)
   __asm__ volatile("yield");
-#elif defined(__x86_64__) || defined(_M_X64)
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
   __asm__ volatile("pause");
 #else
   std::this_thread::yield();
@@ -188,18 +216,61 @@ bool HeaderValid(const UserLmHeader* hdr) {
 }
 
 void EnforceProtectedCap(UserNgramSlot* slot, int keep_idx) {
-  int protected_count = 0;
+  constexpr int kMaxTotalProtectedPerSlot = 4;  // Always leave >= 1/5 for learning
+  constexpr int kMaxBlockedPerSlot = 4;
+  int pinned_count = 0;
+  int blocked_count = 0;
   for (uint8_t i = 0; i < slot->count; ++i) {
-    if (IsProtected(slot->targets[i]))
-      ++protected_count;
+    if ((slot->targets[i].flags & kTargetFlagPinned) != 0)
+      ++pinned_count;
+    if ((slot->targets[i].flags & kTargetFlagBlocked) != 0)
+      ++blocked_count;
   }
-  while (protected_count > static_cast<int>(kMaxProtectedPerSlot)) {
+
+  // 1. Pinned items yield to Blocked tombstones so pinning can NEVER delete a
+  //    Blocked entry and resurrect a user-blocked word; preserve `keep_idx` up
+  //    to 3 Blocks + 1 Pin, and if 4 Blocks already exist convert the 5th-slot
+  //    Pin into a strong +2.0 Boost so >= 1 slot stays unprotected for learning.
+  while (pinned_count + blocked_count >
+             static_cast<int>(kMaxProtectedPerSlot) &&
+         pinned_count > 0) {
     int victim = -1;
     uint32_t oldest_tick = UINT32_MAX;
     for (uint8_t i = 0; i < slot->count; ++i) {
       if (static_cast<int>(i) == keep_idx)
         continue;
-      if (!IsProtected(slot->targets[i]))
+      if ((slot->targets[i].flags & kTargetFlagPinned) == 0)
+        continue;
+      if (victim < 0 || slot->targets[i].last_tick < oldest_tick) {
+        oldest_tick = slot->targets[i].last_tick;
+        victim = static_cast<int>(i);
+      }
+    }
+    if (victim >= 0) {
+      slot->targets[victim].flags &= static_cast<uint8_t>(~kTargetFlagPinned);
+      --pinned_count;
+    } else if (pinned_count + blocked_count > kMaxTotalProtectedPerSlot &&
+               keep_idx >= 0 && keep_idx < static_cast<int>(slot->count) &&
+               (slot->targets[keep_idx].flags & kTargetFlagPinned) != 0) {
+      slot->targets[keep_idx].flags &= static_cast<uint8_t>(~kTargetFlagPinned);
+      slot->targets[keep_idx].flags |= kTargetFlagBoosted;
+      slot->targets[keep_idx].manual_delta_q =
+          SaturatingAddI8(slot->targets[keep_idx].manual_delta_q, 8);
+      --pinned_count;
+    } else {
+      break;
+    }
+  }
+
+  // 2. Allow up to kMaxBlockedPerSlot (4 of 5) explicit Blocked tombstones in a
+  //    single context; only evict the oldest block if a 5th block is added.
+  while (blocked_count > kMaxBlockedPerSlot) {
+    int victim = -1;
+    uint32_t oldest_tick = UINT32_MAX;
+    for (uint8_t i = 0; i < slot->count; ++i) {
+      if (static_cast<int>(i) == keep_idx)
+        continue;
+      if ((slot->targets[i].flags & kTargetFlagBlocked) == 0)
         continue;
       if (victim < 0 || slot->targets[i].last_tick < oldest_tick) {
         oldest_tick = slot->targets[i].last_tick;
@@ -208,21 +279,15 @@ void EnforceProtectedCap(UserNgramSlot* slot, int keep_idx) {
     }
     if (victim < 0)
       break;
-    if ((slot->targets[victim].flags & kTargetFlagBlocked) != 0) {
-      // Evict blocked tombstones by removing the entry instead of clearing the
-      // Blocked flag, so a previously blocked candidate can never resurrect.
-      for (uint8_t j = static_cast<uint8_t>(victim); j + 1 < slot->count; ++j) {
-        slot->targets[j] = slot->targets[j + 1];
-      }
-      --slot->count;
-      std::memset(&slot->targets[slot->count], 0, sizeof(UserNgramTarget));
-      if (victim < keep_idx) {
-        --keep_idx;
-      }
-    } else {
-      slot->targets[victim].flags &= static_cast<uint8_t>(~kTargetFlagPinned);
+    for (uint8_t j = static_cast<uint8_t>(victim); j + 1 < slot->count; ++j) {
+      slot->targets[j] = slot->targets[j + 1];
     }
-    --protected_count;
+    --slot->count;
+    std::memset(&slot->targets[slot->count], 0, sizeof(UserNgramTarget));
+    if (victim < keep_idx) {
+      --keep_idx;
+    }
+    --blocked_count;
   }
 }
 
@@ -282,11 +347,23 @@ UserNgramStore::~UserNgramStore() {
   Close();
 }
 
-bool UserNgramStore::Open(const rime::path& db_path) {
+bool UserNgramStore::Open(const rime::path& db_path_arg) {
+  // Copy upfront so Close() -> db_path_.clear() never aliases the argument
+  // when callers pass store.Open(store.db_path()).
+  const rime::path db_path = db_path_arg;
   if (db_path.empty())
     return false;
   if (IsOpen() && db_path_ == db_path) {
+#if defined(_WIN32)
     return true;
+#else
+    struct stat cur{};
+    if (::stat(db_path_.c_str(), &cur) == 0 && cur.st_dev == mapped_dev_ &&
+        cur.st_ino == mapped_ino_) {
+      return true;
+    }
+    // Underlying file was unlinked or replaced by another process; reopen.
+#endif
   }
   Close();
 
@@ -340,20 +417,22 @@ bool UserNgramStore::Open(const rime::path& db_path) {
   if (fd < 0)
     return false;
   struct stat st{};
-  bool need_resize = (::fstat(fd, &st) != 0) ||
-                     (static_cast<size_t>(st.st_size) != kUserLmFileSize);
+  bool fstat_ok = (::fstat(fd, &st) == 0);
+  bool need_resize =
+      !fstat_ok || (static_cast<size_t>(st.st_size) != kUserLmFileSize);
   if (need_resize) {
     ScopedFlock lock(fd, kMaintenanceLockWaitMs);
     if (!lock.locked()) {
       ::close(fd);
       return false;
     }
-    if (::fstat(fd, &st) != 0 ||
-        static_cast<size_t>(st.st_size) != kUserLmFileSize) {
+    fstat_ok = (::fstat(fd, &st) == 0);
+    if (!fstat_ok || static_cast<size_t>(st.st_size) != kUserLmFileSize) {
       if (::ftruncate(fd, static_cast<off_t>(kUserLmFileSize)) != 0) {
         ::close(fd);
         return false;
       }
+      fstat_ok = (::fstat(fd, &st) == 0);
     }
   }
   void* view = ::mmap(nullptr, kUserLmFileSize, PROT_READ | PROT_WRITE,
@@ -363,6 +442,8 @@ bool UserNgramStore::Open(const rime::path& db_path) {
     return false;
   }
   fd_ = fd;
+  mapped_dev_ = fstat_ok ? st.st_dev : 0;
+  mapped_ino_ = fstat_ok ? st.st_ino : 0;
   base_ = static_cast<uint8_t*>(view);
 #endif
 
@@ -384,7 +465,14 @@ bool UserNgramStore::Open(const rime::path& db_path) {
       }
     }
   }
-  RebuildGlobalBloom();
+  if (AtomicLoadU32(&header()->global_block_epoch) != 0u) {
+    for (size_t i = 0; i < 4; ++i) {
+      global_bloom_[i] =
+          AtomicLoadU64(&header()->global_bloom[i], std::memory_order_acquire);
+    }
+  } else {
+    RebuildGlobalBloom();
+  }
   return true;
 }
 
@@ -405,6 +493,8 @@ void UserNgramStore::Close() {
       ::close(fd_);
       fd_ = -1;
     }
+    mapped_dev_ = 0;
+    mapped_ino_ = 0;
 #endif
     base_ = nullptr;
   }
@@ -445,6 +535,10 @@ bool UserNgramStore::InitHeaderUnderLock() {
   AtomicStoreU32(&hdr->global_tick, 1u);
   AtomicStoreU32(&hdr->active_slots, 0u);
   hdr->updated_epoch_ms = CurrentEpochMs();
+  for (size_t i = 0; i < 4; ++i) {
+    AtomicStoreU64(&hdr->global_bloom[i], 0ULL, std::memory_order_relaxed);
+  }
+  AtomicStoreU32(&hdr->global_block_epoch, 1u);
   std::atomic_thread_fence(std::memory_order_release);
   return true;
 }
@@ -471,6 +565,20 @@ void UserNgramStore::RebuildGlobalBloom() {
   }
 }
 
+void UserNgramStore::SyncGlobalBloomToHeaderUnderLock() {
+  if (!base_)
+    return;
+  auto* hdr = header();
+  for (size_t i = 0; i < 4; ++i) {
+    AtomicStoreU64(&hdr->global_bloom[i], global_bloom_[i],
+                   std::memory_order_release);
+  }
+  uint32_t next_ep = AtomicLoadU32(&hdr->global_block_epoch) + 1u;
+  if (next_ep == 0u)
+    next_ep = 1u;
+  AtomicStoreU32(&hdr->global_block_epoch, next_ep);
+}
+
 void UserNgramStore::AddGlobalBloom(std::string_view word) {
   uint32_t b1 = 0, b2 = 0;
   ComputeBloomBits(word, &b1, &b2);
@@ -478,9 +586,49 @@ void UserNgramStore::AddGlobalBloom(std::string_view word) {
   global_bloom_[b2 >> 6] |= (uint64_t{1} << (b2 & 63u));
 }
 
+void UserNgramStore::AddGlobalBloomToHeaderUnderLock(std::string_view word) {
+  AddGlobalBloom(word);
+  if (!base_)
+    return;
+  auto* hdr = header();
+  if (AtomicLoadU32(&hdr->global_block_epoch) == 0u) {
+    // First global-block write on a fresh user_lm.bin: publish full rebuilt
+    // bloom filter and initialize global_block_epoch to 1.
+    RebuildGlobalBloom();
+    SyncGlobalBloomToHeaderUnderLock();
+    return;
+  }
+  uint32_t b1 = 0, b2 = 0;
+  ComputeBloomBits(word, &b1, &b2);
+  const uint64_t prev1 =
+      AtomicLoadU64(&hdr->global_bloom[b1 >> 6], std::memory_order_relaxed);
+  AtomicStoreU64(&hdr->global_bloom[b1 >> 6],
+                 prev1 | (uint64_t{1} << (b1 & 63u)),
+                 std::memory_order_release);
+  const uint64_t prev2 =
+      AtomicLoadU64(&hdr->global_bloom[b2 >> 6], std::memory_order_relaxed);
+  AtomicStoreU64(&hdr->global_bloom[b2 >> 6],
+                 prev2 | (uint64_t{1} << (b2 & 63u)),
+                 std::memory_order_release);
+  uint32_t next_ep = AtomicLoadU32(&hdr->global_block_epoch) + 1u;
+  if (next_ep == 0u)
+    next_ep = 1u;
+  AtomicStoreU32(&hdr->global_block_epoch, next_ep);
+}
+
 bool UserNgramStore::MayBeGloballyBlocked(std::string_view word) const {
   uint32_t b1 = 0, b2 = 0;
   ComputeBloomBits(word, &b1, &b2);
+  if (base_ && AtomicLoadU32(&header()->global_block_epoch) != 0u) {
+    const uint64_t w1 =
+        AtomicLoadU64(&header()->global_bloom[b1 >> 6],
+                      std::memory_order_acquire);
+    const uint64_t w2 =
+        AtomicLoadU64(&header()->global_bloom[b2 >> 6],
+                      std::memory_order_acquire);
+    return ((w1 & (uint64_t{1} << (b1 & 63u))) != 0) &&
+           ((w2 & (uint64_t{1} << (b2 & 63u))) != 0);
+  }
   const bool hit1 = (global_bloom_[b1 >> 6] & (uint64_t{1} << (b1 & 63u))) != 0;
   const bool hit2 = (global_bloom_[b2 >> 6] & (uint64_t{1} << (b2 & 63u))) != 0;
   return hit1 && hit2;
@@ -541,9 +689,28 @@ bool UserNgramStore::FindSlotSnapshot(uint8_t order,
                                       UserNgramSlot* out) const {
   if (!base_ || !out || ctx.empty() || ctx.size() >= 36u)
     return false;
+  if (AtomicLoadU32(&header()->active_slots) == 0u)
+    return false;
   const uint64_t hash = HashOrderAndContext(order, ctx);
   const size_t bucket_idx = static_cast<size_t>(hash & (kUserLmBuckets - 1u));
+  const UserNgramBucket& bucket = buckets()[bucket_idx];
   for (size_t w = 0; w < kUserLmWays; ++w) {
+    // Seqlock-protected 20-byte header pre-check before copying 256 bytes:
+    // skips empty or non-matching ways in ~2 ns.
+    const UserNgramSlot* src = &bucket.ways[w];
+    const uint32_t seq1 = AtomicLoadU32(&src->write_seq);
+    if ((seq1 & 1u) == 0u) {
+      const uint8_t cnt = src->count;
+      const uint64_t h = src->ctx_hash;
+      const uint8_t ord = src->order;
+      const uint8_t clen = src->ctx_len;
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (AtomicLoadU32(&src->write_seq) == seq1) {
+        if (cnt == 0u || h != hash || ord != order || clen != ctx.size()) {
+          continue;
+        }
+      }
+    }
     UserNgramSlot snap{};
     if (!ReadSlotSnapshot(bucket_idx, w, &snap))
       continue;
@@ -748,12 +915,20 @@ bool UserNgramStore::UpsertUnderLock(
         }
       }
       if (victim < 0) {
+        const bool is_passive_learn = !action_override.has_value();
         for (uint8_t i = 0; i < slot.count; ++i) {
+          if (is_passive_learn &&
+              (slot.targets[i].flags & kTargetFlagBlocked) != 0) {
+            continue;
+          }
           double d = ReadDecayedDee(slot.targets[i], now_tick);
           if (victim < 0 || d < min_dee) {
             min_dee = d;
             victim = static_cast<int>(i);
           }
+        }
+        if (victim < 0 && is_passive_learn) {
+          return false;
         }
       }
       t_idx = victim >= 0 ? victim : 0;
@@ -934,7 +1109,7 @@ bool UserNgramStore::ApplyAction(std::string_view cleaned_context,
   if (action == kRimeLmActionBlockGlobal) {
     if (UpsertUnderLock(0, candidate, candidate, 0.0, false, now_tick,
                         kRimeLmActionBlockGlobal)) {
-      AddGlobalBloom(candidate);
+      AddGlobalBloomToHeaderUnderLock(candidate);
       return true;
     }
     return false;
@@ -951,6 +1126,7 @@ bool UserNgramStore::ApplyAction(std::string_view cleaned_context,
     }
     if (removed_global) {
       RebuildGlobalBloom();
+      SyncGlobalBloomToHeaderUnderLock();
     }
     return changed;
   }
@@ -1033,8 +1209,14 @@ UserContextLookupResult UserNgramStore::LookupBackoff(
   return result;
 }
 
+bool UserNgramStore::HasActiveEntries() const {
+  return IsOpen() && AtomicLoadU32(&header()->active_slots) > 0u;
+}
+
 bool UserNgramStore::IsGloballyBlocked(std::string_view word) const {
   if (!IsOpen() || word.empty() || word.size() >= 36u)
+    return false;
+  if (AtomicLoadU32(&header()->active_slots) == 0u)
     return false;
   if (!MayBeGloballyBlocked(word))
     return false;
@@ -1055,6 +1237,8 @@ bool UserNgramStore::IsGloballyBlocked(std::string_view word) const {
 float UserNgramStore::ComputeUserBigramGain(std::string_view cleaned_context,
                                             std::string_view word) const {
   if (!IsOpen() || word.empty() || word.size() >= 24u)
+    return 0.0f;
+  if (AtomicLoadU32(&header()->active_slots) == 0u)
     return 0.0f;
   if (IsGloballyBlocked(word))
     return -10.0f;
@@ -1340,6 +1524,7 @@ bool UserNgramStore::ImportTsv(const rime::path& tsv_path) {
   }
   header()->updated_epoch_ms = CurrentEpochMs();
   RebuildGlobalBloom();
+  SyncGlobalBloomToHeaderUnderLock();
   return true;
 }
 
